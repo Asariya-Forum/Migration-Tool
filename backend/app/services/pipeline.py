@@ -1,793 +1,1672 @@
-﻿"""AsariyaForum PDF inspection, metadata extraction and branding pipeline."""
+﻿
+"""
+AsariyaForum PDF Processing Engine
+==================================
 
+Features:
+    - English, Urdu and Arabic OCR.
+    - Tesseract automatic configuration.
+    - Page-wide selectable-text and scanned URL detection (including cover).
+    - Old Kitab-o-Sunnat URL replacement.
+    - Centered footer branding.
+    - Disclaimer page replacement.
+    - Page-wise processing progress callback.
+    - Temporary output and final PDF verification.
+
+Public functions:
+    inspect_pdf(pdf_path, original_filename=None)
+    process_pdf(
+        input_pdf,
+        output_pdf,
+        disclaimer_image_path=None,
+        config=None,
+        progress_callback=None,
+    )
+
+IMPORTANT:
+    OCR cannot reconstruct text hidden underneath a stamp.
+    Review flagged pages before bulk publishing.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import difflib
 import os
 import re
-import time
+import shutil
+
+from dataclasses import dataclass
 from pathlib import Path
-from io import BytesIO
+from typing import Any, Optional, Callable
 
-import fitz
+import pymupdf
 import pytesseract
-from PIL import Image, ImageDraw, ImageFont
 
-from app.core.config import settings
+from PIL import Image, ImageOps
+from pytesseract import Output
 
 
-BRAND = "www.AsariyaForum.com"
+logger = logging.getLogger("asariyaforum.pdf")
 
-DISCLAIMER = """DISCLAIMER
 
-This book is provided for educational and informational purposes only.
-The content is based on available sources and may not represent the
-complete subject matter.
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
 
-The publisher and website (www.asariyaforum.com) do not accept
-responsibility for any errors, omissions, or inaccuracies in the content.
-Readers are advised to verify information through reliable sources
-before acting upon it.
-
-The views and opinions expressed in this book are solely those of the
-author and do not necessarily reflect the views of the publisher or
-the website.
-
-May Allah accept our efforts.
-
-ASARIYA FORUM
-KNOWLEDGE - FAITH - SERVICE"""
-
-SHORT_DISCLAIMER = (
-    "Educational use only. Verify accuracy; views belong to the author."
+DEFAULT_TESSERACT_PATH = (
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 )
 
-LEGACY_BRANDS = (
-    "www.kitaaabosunnat.com",
-    "www.kitaabosunnat.com",
-    "www.kitabosunnat.com",
-    "www.kitabo-sunnat.com",
-    "www.kitab-o-sunnat.com",
-    "www.kitabo sunnat.com",
-    "kitaaabosunnat.com",
-    "kitaabosunnat.com",
-    "kitabosunnat.com",
-    "kitabo-sunnat.com",
-    "kitab-o-sunnat.com",
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-UUID_PATTERN = (
-    r"^[0-9a-fA-F]{8}-"
-    r"[0-9a-fA-F]{4}-"
-    r"[0-9a-fA-F]{4}-"
-    r"[0-9a-fA-F]{4}-"
-    r"[0-9a-fA-F]{12}$"
-)
-
-WATERMARK_FONT = "helv"
-WATERMARK_SIZE = 26
-WATERMARK_COLOR = (0.58, 0.58, 0.58)
-
-# First-page cover replacement settings.
-# Adjust these if the old website appears in a different position.
-COVER_BRANDING_BAND_HEIGHT = 48
-COVER_BRANDING_FONT_SIZE = 12
-COVER_BRANDING_BACKGROUND = (0.93, 0.87, 0.78)
-COVER_BRANDING_TEXT_COLOR = (0.20, 0.12, 0.08)
+DEFAULT_TESSDATA_PATH = PROJECT_ROOT / "tessdata"
 
 
-class WatermarkTimeout(TimeoutError):
-    """Raised when PDF processing exceeds its configured deadline."""
+@dataclass
+class PipelineConfig:
 
+    website_text: str = "www.AsariyaForum.com"
 
-def clean_metadata_value(value: str) -> str:
-    """Normalize metadata and reject legacy branding and UUIDs."""
-    value = re.sub(r"\s+", " ", value or "")
-    value = value.strip(" \t\r\n:：-–—|")
+    footer_text: str = "www.asariyaforum.com"
 
-    if any(brand in value.casefold() for brand in LEGACY_BRANDS):
-        return ""
-
-    if re.fullmatch(UUID_PATTERN, value):
-        return ""
-
-    return value[:300]
-
-
-def _tessdata_path() -> Path:
-    """Resolve the configured Tesseract language-data directory."""
-    path = Path(settings.tessdata_dir)
-
-    if not path.is_absolute():
-        path = Path.cwd() / path
-
-    return path.resolve()
-
-
-def run_ocr(
-    image: Image.Image,
-    languages: str = "eng+urd",
-) -> str:
-    """Run OCR using the configured Tesseract installation."""
-    executable = Path(settings.tesseract_exe)
-    data_dir = _tessdata_path()
-
-    available = [
-        lang
-        for lang in languages.split("+")
-        if (data_dir / f"{lang}.traineddata").is_file()
-    ]
-
-    if not executable.is_file() or not available:
-        return ""
-
-    old_command = pytesseract.pytesseract.tesseract_cmd
-    old_prefix = os.environ.get("TESSDATA_PREFIX")
-
-    try:
-        pytesseract.pytesseract.tesseract_cmd = str(executable)
-        os.environ["TESSDATA_PREFIX"] = str(data_dir)
-
-        image = image.convert("L")
-        image.thumbnail((2200, 3000), Image.Resampling.LANCZOS)
-
-        return pytesseract.image_to_string(
-            image,
-            lang="+".join(available),
-            config="--psm 3",
-        )
-
-    except Exception:
-        return ""
-
-    finally:
-        pytesseract.pytesseract.tesseract_cmd = old_command
-
-        if old_prefix is None:
-            os.environ.pop("TESSDATA_PREFIX", None)
-        else:
-            os.environ["TESSDATA_PREFIX"] = old_prefix
-
-
-def _extract_pdf_text(
-    path: Path,
-    max_pages: int = 15,
-) -> tuple[str, bool]:
-    """Extract selectable text and OCR scanned pages for inspection."""
-    chunks = []
-    used_ocr = False
-
-    try:
-        with fitz.open(path) as document:
-            for index in range(min(len(document), max_pages)):
-                page = document[index]
-                text = page.get_text("text") or ""
-
-                if len(re.sub(r"\s+", "", text)) < 35:
-                    pixmap = page.get_pixmap(
-                        matrix=fitz.Matrix(1.5, 1.5),
-                        alpha=False,
-                    )
-
-                    with Image.open(
-                        BytesIO(pixmap.tobytes("png"))
-                    ) as image:
-                        ocr_text = run_ocr(image)
-
-                    if ocr_text.strip():
-                        text = (text + "\n" + ocr_text).strip()
-                        used_ocr = True
-
-                if text.strip():
-                    chunks.append(text)
-
-    except Exception:
-        pass
-
-    return "\n\n".join(chunks), used_ocr
-
-
-def _find_label_value(text: str, kind: str) -> str:
-    """Find metadata following common English or Urdu labels."""
-    labels = {
-        "title": [
-            r"book\s*title",
-            r"name\s+of\s+(?:the\s+)?book",
-            r"title",
-            "\u0639\u0646\u0648\u0627\u0646",
-            "\u0646\u0627\u0645 \u06a9\u062a\u0627\u0628",
-        ],
-        "author": [
-            r"written\s+by",
-            r"authored\s+by",
-            r"author",
-            "\u0645\u0635\u0646\u0641",
-            "\u0645\u0624\u0644\u0641",
-            "\u0645\u0631\u062a\u0628",
-        ],
-        "publisher": [
-            r"published\s+by",
-            r"publisher",
-            r"publication",
-            "\u0646\u0627\u0634\u0631",
-            "\u0627\u0634\u0627\u0639\u062a",
-        ],
-    }[kind]
-
-    lines = [
-        re.sub(r"\s+", " ", line).strip(" \t:：-–—|")
-        for line in (text or "").splitlines()
-    ]
-
-    for index, line in enumerate(lines):
-        for label in labels:
-            match = re.search(
-                r"^\s*" + label + r"\s*[:：\-–—]?\s*(.*?)\s*$",
-                line,
-                re.IGNORECASE,
-            )
-
-            if not match:
-                continue
-
-            value = clean_metadata_value(match.group(1))
-
-            if value:
-                return value
-
-            if index + 1 < len(lines):
-                next_value = clean_metadata_value(lines[index + 1])
-                if next_value:
-                    return next_value
-
-    return ""
-
-
-def _metadata_from_filename(
-    original_filename: str,
-) -> tuple[str, str]:
-    """Infer a possible title and author from the upload filename."""
-    stem = Path(original_filename).stem.strip()
-    stem = re.sub(r"[_\s]+", " ", stem).strip()
-
-    if re.fullmatch(UUID_PATTERN, stem):
-        return "", ""
-
-    match = re.match(
-        r"^(.*?)\s*[\(\[]\s*(.*?)\s*[\)\]]\s*$",
-        stem,
+    old_domain_pattern: str = (
+        r"kitab[o0]?\s*o?\s*sunnat|"
+        r"kitab[o0]?\s*[-_.]?\s*sunnat"
     )
 
-    if match:
-        return (
-            clean_metadata_value(match.group(1)),
-            clean_metadata_value(match.group(2)),
-        )
+    # Keep all three languages validated for the wider library workflow.
+    # Legacy website URLs are Latin-script, so their OCR pass uses English.
+    ocr_languages: str = "eng+urd+ara"
+    url_ocr_language: str = "eng"
 
-    return clean_metadata_value(stem), ""
+    ocr_dpi: int = 180
 
-
-def _detect_category(text: str) -> str:
-    """Suggest a category from basic English and Urdu keywords."""
-    lower_text = (text or "").casefold()
-
-    if any(word in lower_text for word in (
-        "hadith",
-        "hadees",
-        "\u062d\u062f\u06cc\u062b",
-    )):
-        return "Hadith"
-
-    if any(word in lower_text for word in (
-        "tafsir",
-        "tafseer",
-        "\u062a\u0641\u0633\u06cc\u0631",
-    )):
-        return "Tafseer"
-
-    if any(word in lower_text for word in (
-        "fiqh",
-        "\u0641\u0642\u06c1",
-    )):
-        return "Fiqh"
-
-    if "seerah" in lower_text or "sirah" in lower_text:
-        return "Seerah"
-
-    if "islamic studies" in lower_text:
-        return "Islamic Studies"
-
-    return ""
-
-
-def inspect_pdf(
-    path: Path,
-    original_filename: str = "",
-) -> dict:
-    """Inspect a PDF and return metadata and review flags."""
-    path = Path(path)
-
-    if not path.is_file() or path.stat().st_size == 0:
-        return {
-            "status": "failed",
-            "stage": "inspection",
-            "message": "PDF file is missing or empty.",
-            "metadata": {},
-        }
-
-    try:
-        with fitz.open(path) as document:
-            if len(document) == 0:
-                raise ValueError("PDF contains no pages.")
-
-            pdf_info = document.metadata or {}
-            page_count = len(document)
-
-    except Exception as exc:
-        return {
-            "status": "failed",
-            "stage": "inspection",
-            "message": f"Could not open PDF: {exc}",
-            "metadata": {},
-        }
-
-    text, used_ocr = _extract_pdf_text(path)
-    filename = original_filename or path.name
-
-    filename_title, filename_author = _metadata_from_filename(filename)
-
-    embedded_title = clean_metadata_value(pdf_info.get("title", ""))
-    embedded_author = clean_metadata_value(pdf_info.get("author", ""))
-
-    extracted_title = _find_label_value(text, "title")
-    extracted_author = _find_label_value(text, "author")
-    publisher = _find_label_value(text, "publisher")
-
-    title = embedded_title or extracted_title or filename_title
-    author = embedded_author or extracted_author or filename_author
-
-    title_from_filename = bool(
-        filename_title and not embedded_title and not extracted_title
+    # Scan the full 360-degree range in 30-degree steps. This detects
+    # vertical and diagonal legacy stamps, not only horizontal text.
+    # The threshold image is limited to cardinal angles to control runtime.
+    ocr_angles: tuple[int, ...] = (
+        0, 30, 60, 90, 120, 150,
+        180, 210, 240, 270, 300, 330,
     )
 
-    category = _detect_category(text)
-    reasons = []
+    min_ocr_confidence: float = 25.0
+    url_fuzzy_threshold: float = 0.80
 
-    if not title or title_from_filename:
-        reasons.append("Confirm title")
+    url_padding_points: float = 3.0
 
-    if not author:
-        reasons.append("Author not confidently detected")
+    replace_footer_band: bool = True
 
-    if not publisher:
-        reasons.append("Publisher not confidently detected")
+    footer_band_fraction: float = 0.075
 
-    if not category:
-        reasons.append("Confirm category")
+    insert_footer_url: bool = True
 
-    if used_ocr:
-        reasons.append("OCR used; verify extracted metadata")
+    replace_old_header_url: bool = True
 
-    metadata = {
-        "title": title,
-        "author": author,
-        "publisher": publisher,
-        "category": category,
-        "page_count": page_count,
-        "ocr_used": used_ocr,
-        "review_required": bool(reasons),
-        "review_reasons": reasons,
-    }
-
-    return {
-        "status": "needs_review" if reasons else "uploaded",
-        "stage": "metadata_review" if reasons else "uploaded",
-        "message": (
-            "PDF inspected. Please verify the extracted metadata."
-            if reasons
-            else "PDF inspected successfully."
-        ),
-        "metadata": metadata,
-    }
+    tesseract_cmd: Optional[str] = DEFAULT_TESSERACT_PATH
 
 
-def _check_deadline(started: float, timeout: int) -> None:
-    """Raise a timeout before starting another expensive operation."""
-    elapsed = time.monotonic() - started
+# ============================================================
+# 2. PATH HELPERS
+# ============================================================
 
-    if elapsed >= timeout:
-        raise WatermarkTimeout(
-            f"Processing exceeded {timeout}-second limit "
-            f"after {elapsed:.1f} seconds."
+def _default_disclaimer_path() -> Path:
+
+    return (
+        Path(__file__).resolve().parents[1]
+        / "assets"
+        / "disclaimer_page.png"
+    )
+
+
+# ============================================================
+# 3. TEXT HELPERS
+# ============================================================
+
+def _normalise(value: str) -> str:
+
+    value = (value or "").lower()
+
+    value = value.replace("0", "o")
+
+    return re.sub(r"[^a-z]", "", value)
+
+
+def _is_old_url(
+    value: str,
+    cfg: PipelineConfig,
+) -> bool:
+
+    compact = _normalise(value)
+
+    if "kitabosunnat" in compact:
+        return True
+
+    return bool(
+        re.search(
+            cfg.old_domain_pattern,
+            value or "",
+            re.IGNORECASE,
         )
+    )
 
 
-def _replace_first_page_branding(document: fitz.Document) -> bool:
-    """
-    Add AsariyaForum branding over the first-page cover branding area.
+def _json_rect(rect: pymupdf.Rect) -> list[float]:
 
-    This is a visual cover-band replacement, not automatic background
-    reconstruction. Adjust COVER_BRANDING_BAND_HEIGHT and colors to fit
-    your cover design. It does not change the original input PDF.
-    """
-    if len(document) == 0:
+    return [
+        round(float(value), 2)
+        for value in rect
+    ]
+
+
+def _rects_overlap(
+    first: pymupdf.Rect,
+    second: pymupdf.Rect,
+) -> bool:
+
+    if not first.intersects(second):
         return False
 
-    page = document[0]
-    rect = page.rect
+    intersection = first & second
 
-    band_height = min(COVER_BRANDING_BAND_HEIGHT, rect.height * 0.20)
-    band = fitz.Rect(
-        rect.x0,
-        rect.y0,
-        rect.x1,
-        rect.y0 + band_height,
+    smaller_area = min(
+        first.get_area(),
+        second.get_area(),
     )
 
-    # Cover the old branding area with a configurable background.
-    page.draw_rect(
-        band,
-        color=COVER_BRANDING_BACKGROUND,
-        fill=COVER_BRANDING_BACKGROUND,
-        width=0,
-        overlay=True,
+    if smaller_area <= 0:
+        return False
+
+    return (
+        intersection.get_area() / smaller_area
+    ) > 0.45
+
+
+# ============================================================
+# 4. TESSERACT VALIDATION
+# ============================================================
+
+def _check_tesseract(
+    cfg: PipelineConfig,
+) -> dict[str, Any]:
+
+    configured_path = (
+        cfg.tesseract_cmd
+        or pytesseract.pytesseract.tesseract_cmd
+        or DEFAULT_TESSERACT_PATH
     )
 
-    # Center the new website name.
-    font_size = COVER_BRANDING_FONT_SIZE
-    text_width = fitz.get_text_length(
-        BRAND,
-        fontname="hebo",
-        fontsize=font_size,
+    executable_path = Path(configured_path)
+
+    if executable_path.is_file():
+
+        pytesseract.pytesseract.tesseract_cmd = str(
+            executable_path.resolve()
+        )
+
+    elif shutil.which(str(configured_path)):
+
+        pytesseract.pytesseract.tesseract_cmd = str(
+            configured_path
+        )
+
+    else:
+
+        raise RuntimeError(
+            "Tesseract OCR executable not found. "
+            f"Checked: {configured_path}. "
+            "Verify the installation path."
+        )
+
+    executable = Path(
+        pytesseract.pytesseract.tesseract_cmd
     )
 
-    x = rect.x0 + max(4, (rect.width - text_width) / 2)
-    y = rect.y0 + min(band_height - 5, (band_height + font_size) / 2)
+    if not executable.is_file():
 
-    page.insert_text(
-        fitz.Point(x, y),
-        BRAND,
-        fontname="hebo",
-        fontsize=font_size,
-        color=COVER_BRANDING_TEXT_COLOR,
-        overlay=True,
+        raise RuntimeError(
+            f"Configured Tesseract executable is missing: "
+            f"{executable}"
+        )
+
+    tessdata_path = DEFAULT_TESSDATA_PATH.resolve()
+
+    if not tessdata_path.is_dir():
+
+        raise RuntimeError(
+            "Project tessdata folder not found: "
+            f"{tessdata_path}"
+        )
+
+    required = {
+        language.strip()
+        for language in cfg.ocr_languages.split("+")
+        if language.strip()
+    }
+
+    missing_files = []
+
+    for language in required:
+
+        language_file = (
+            tessdata_path
+            / f"{language}.traineddata"
+        )
+
+        if not language_file.is_file():
+
+            missing_files.append(
+                language_file.name
+            )
+
+    if missing_files:
+
+        raise RuntimeError(
+            "Missing Tesseract language files in project "
+            "tessdata folder: "
+            + ", ".join(missing_files)
+        )
+
+    os.environ["TESSDATA_PREFIX"] = str(
+        tessdata_path
     )
-
-    return True
-
-
-def _replace_second_page_with_disclaimer(
-    document: fitz.Document,
-) -> None:
-    """
-    Replace page two with the disclaimer.
-
-    Use only when the source's second page is known to be an old
-    disclaimer page. Otherwise, replacing it may remove book content.
-    """
-    if len(document) < 2:
-        document.new_page(width=595, height=842)
-
-    document.delete_page(1)
-    page = document.new_page(pno=1, width=595, height=842)
-
-    page.insert_textbox(
-        fitz.Rect(55, 55, 540, 780),
-        DISCLAIMER,
-        fontsize=11,
-        fontname="helv",
-        lineheight=1.4,
-    )
-
-    page.insert_text(
-        fitz.Point(55, 815),
-        BRAND,
-        fontsize=10,
-        fontname="helv",
-    )
-
-
-def _remove_legacy_text(page: fitz.Page) -> bool:
-    """
-    Redact known legacy domains and selectable text in page margins.
-
-    Text embedded in scanned images cannot reliably be removed here.
-    """
-    found = False
-    page_rect = page.rect
-    top_limit = page_rect.y0 + 35
-    bottom_limit = page_rect.y1 - 35
-
-    searchable_text = page.get_text("text").casefold()
-
-    for legacy in LEGACY_BRANDS:
-        if legacy not in searchable_text:
-            continue
-
-        for rect in page.search_for(legacy):
-            page.add_redact_annot(rect, fill=(1, 1, 1))
-            found = True
-
-    data = page.get_text("dict")
-
-    for block in data.get("blocks", []):
-        if block.get("type") != 0:
-            continue
-
-        for line in block.get("lines", []):
-            for span in line.get("spans", []):
-                span_text = span.get("text", "").strip()
-
-                if not span_text:
-                    continue
-
-                if "asariyaforum.com" in span_text.casefold():
-                    continue
-
-                x0, y0, x1, y1 = span.get(
-                    "bbox",
-                    (0, 0, 0, 0),
-                )
-
-                if not (y1 <= top_limit or y0 >= bottom_limit):
-                    continue
-
-                rect = fitz.Rect(x0, y0, x1, y1)
-
-                if rect.is_valid and not rect.is_empty:
-                    page.add_redact_annot(rect, fill=(1, 1, 1))
-                    found = True
-
-    if found:
-        page.apply_redactions()
-
-    return found
-
-
-def _add_branding(
-    page: fitz.Page,
-    number: int,
-) -> None:
-    """Add visible foreground watermark, header, footer and disclaimer."""
-    rect = page.rect
-
-    header_size = 10
-    header_width = fitz.get_text_length(
-        BRAND,
-        fontname="helv",
-        fontsize=header_size,
-    )
-
-    page.insert_text(
-        fitz.Point(
-            rect.x0 + (rect.width - header_width) / 2,
-            rect.y0 + 20,
-        ),
-        BRAND,
-        fontsize=header_size,
-        fontname="helv",
-        color=(0.1, 0.1, 0.1),
-        overlay=True,
-    )
-
-    watermark_size = WATERMARK_SIZE
-    watermark_width = fitz.get_text_length(
-        BRAND,
-        fontname=WATERMARK_FONT,
-        fontsize=watermark_size,
-    )
-
-    watermark_x = rect.x0 + (rect.width - watermark_width) / 2
-    watermark_y = rect.y0 + (rect.height / 2)
-
-    page.insert_text(
-        fitz.Point(watermark_x, watermark_y),
-        BRAND,
-        fontsize=watermark_size,
-        fontname=WATERMARK_FONT,
-        color=WATERMARK_COLOR,
-        overlay=True,
-    )
-
-    page.insert_textbox(
-        fitz.Rect(
-            rect.x0 + 30,
-            rect.y1 - 38,
-            rect.x1 - 30,
-            rect.y1 - 25,
-        ),
-        SHORT_DISCLAIMER,
-        fontsize=5,
-        fontname="helv",
-        color=(0.25, 0.25, 0.25),
-        align=fitz.TEXT_ALIGN_CENTER,
-        overlay=True,
-    )
-
-    page.insert_text(
-        fitz.Point(rect.x0 + 30, rect.y1 - 10),
-        str(number),
-        fontsize=8,
-        fontname="helv",
-        color=(0.2, 0.2, 0.2),
-        overlay=True,
-    )
-
-    footer_size = 8
-    footer_width = fitz.get_text_length(
-        BRAND,
-        fontname="helv",
-        fontsize=footer_size,
-    )
-
-    page.insert_text(
-        fitz.Point(
-            rect.x1 - footer_width - 30,
-            rect.y1 - 10,
-        ),
-        BRAND,
-        fontsize=footer_size,
-        fontname="helv",
-        color=(0.2, 0.2, 0.2),
-        overlay=True,
-    )
-
-
-def process_pdf(
-    input_path: Path,
-    output_path: Path,
-) -> dict:
-    """Create a branded PDF copy without modifying the original."""
-    input_path = Path(input_path)
-    output_path = Path(output_path)
-
-    started = time.monotonic()
-    timeout = max(1, int(settings.watermark_timeout_seconds))
-
-    if not input_path.is_file():
-        return {
-            "status": "failed",
-            "stage": "processing",
-            "message": "Input PDF not found.",
-        }
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    temporary_path = output_path.with_name(
-        output_path.stem + ".tmp.pdf"
-    )
-    temporary_path.unlink(missing_ok=True)
-
-    pages_processed = 0
-    legacy_text_redacted = False
-    first_page_branding_replaced = False
 
     try:
-        _check_deadline(started, timeout)
 
-        with fitz.open(input_path) as document:
-            if len(document) == 0:
-                raise ValueError("PDF contains no pages.")
+        version = pytesseract.get_tesseract_version()
 
-            original_pages = len(document)
-
-            # Replace the old cover branding on page one.
-            first_page_branding_replaced = (
-                _replace_first_page_branding(document)
-            )
-
-            # Assumes page two is the old disclaimer page.
-            _replace_second_page_with_disclaimer(document)
-
-            total_pages = len(document)
-
-            for index in range(total_pages):
-                _check_deadline(started, timeout)
-
-                page = document[index]
-
-                legacy_text_redacted = (
-                    _remove_legacy_text(page)
-                    or legacy_text_redacted
-                )
-
-                _add_branding(page, index + 1)
-                pages_processed += 1
-
-            _check_deadline(started, timeout)
-
-            existing_metadata = document.metadata or {}
-
-            document.set_metadata({
-                "title": existing_metadata.get("title") or "",
-                "author": existing_metadata.get("author") or "",
-                "subject": "AsariyaForum branded copy",
-                "keywords": "AsariyaForum.com",
-                "creator": "AsariyaForum PDF Bulk Migration Utility",
-                "producer": "AsariyaForum PDF Bulk Migration Utility",
-            })
-
-            _check_deadline(started, timeout)
-
-            document.save(
-                temporary_path,
-                garbage=1,
-                deflate=True,
-            )
-
-        elapsed = time.monotonic() - started
-
-        if elapsed >= timeout:
-            raise WatermarkTimeout(
-                f"Processing exceeded {timeout}-second limit "
-                f"after PDF save ({elapsed:.1f} seconds)."
-            )
-
-        with fitz.open(temporary_path) as result_document:
-            output_pages = len(result_document)
-
-            if output_pages != pages_processed:
-                raise ValueError(
-                    f"Page verification failed: expected "
-                    f"{pages_processed}, found {output_pages}."
-                )
-
-            missing_watermark_pages = []
-
-            for index in range(output_pages):
-                _check_deadline(started, timeout)
-
-                page_text = result_document[index].get_text("text")
-
-                if BRAND.casefold() not in page_text.casefold():
-                    missing_watermark_pages.append(index + 1)
-
-        if missing_watermark_pages:
-            raise ValueError(
-                "Brand text verification failed on page(s): "
-                + ", ".join(map(str, missing_watermark_pages[:30]))
-            )
-
-        _check_deadline(started, timeout)
-
-        temporary_path.replace(output_path)
-
-        return {
-            "status": "completed",
-            "stage": "stored",
-            "message": (
-                "Branded PDF created. Brand text was verified on "
-                "every page; visually inspect the cover and sample pages."
-            ),
-            "output_path": str(output_path.resolve()),
-            "original_page_count": original_pages,
-            "output_page_count": output_pages,
-            "pages_processed": pages_processed,
-            "watermark_verified_pages": output_pages,
-            "first_page_branding_replaced": first_page_branding_replaced,
-            "second_page_replaced": True,
-            "legacy_text_redaction_attempted": legacy_text_redacted,
-            "scanned_branding_review_required": True,
-            "elapsed_seconds": round(time.monotonic() - started, 2),
-        }
-
-    except WatermarkTimeout as exc:
-        temporary_path.unlink(missing_ok=True)
-
-        return {
-            "status": "timed_out",
-            "stage": "watermarking",
-            "message": str(exc),
-            "pages_processed": pages_processed,
-            "elapsed_seconds": round(time.monotonic() - started, 2),
-            "configured_timeout_seconds": timeout,
-        }
+        installed = set(
+            pytesseract.get_languages(config="")
+        )
 
     except Exception as exc:
-        temporary_path.unlink(missing_ok=True)
+
+        raise RuntimeError(
+            f"Tesseract verification failed: {exc}"
+        ) from exc
+
+    missing_languages = required - installed
+
+    if missing_languages:
+
+        raise RuntimeError(
+            "Missing Tesseract language data: "
+            + ", ".join(sorted(missing_languages))
+        )
+
+    result = {
+        "executable": str(executable),
+        "version": str(version),
+        "languages": sorted(required),
+        "tessdata_path": str(tessdata_path),
+    }
+
+    logger.info(
+        "Tesseract ready: %s",
+        result,
+    )
+
+    return result
+
+
+# ============================================================
+# 5. METADATA INSPECTION
+# ============================================================
+
+def inspect_pdf(
+    pdf_path: str | Path,
+    original_filename: Optional[str] = None,
+) -> dict[str, Any]:
+
+    path = Path(pdf_path)
+
+    if not path.exists():
 
         return {
             "status": "failed",
-            "stage": "processing",
-            "message": f"PDF processing failed: {exc}",
-            "pages_processed": pages_processed,
-            "elapsed_seconds": round(time.monotonic() - started, 2),
-            "configured_timeout_seconds": timeout,
+            "stage": "inspection",
+            "message": f"PDF not found: {path}",
+            "metadata": {
+                "title": "",
+                "author": "",
+                "publisher": "",
+                "category": "",
+                "review_required": True,
+                "review_reasons": [
+                    "PDF file not found."
+                ],
+            },
         }
+
+    reasons: list[str] = []
+
+    try:
+
+        with pymupdf.open(path) as doc:
+
+            if not doc.is_pdf or len(doc) == 0:
+
+                raise ValueError(
+                    "Invalid or empty PDF."
+                )
+
+            info = doc.metadata or {}
+
+            title = (
+                info.get("title") or ""
+            ).strip()
+
+            author = (
+                info.get("author") or ""
+            ).strip()
+
+            subject = (
+                info.get("subject") or ""
+            ).strip()
+
+            filename_title = Path(
+                original_filename or path.name
+            ).stem
+
+            filename_title = (
+                filename_title
+                .replace("_", " ")
+                .replace("-", " ")
+                .strip()
+            )
+
+            if _is_old_url(author, PipelineConfig()):
+
+                author = ""
+
+                reasons.append(
+                    "Author metadata contains an old website URL."
+                )
+
+            if _is_old_url(title, PipelineConfig()):
+
+                title = ""
+
+                reasons.append(
+                    "Title metadata contains an old website URL."
+                )
+
+            metadata = {
+                "title": title or filename_title,
+                "author": author,
+                "publisher": "",
+                "category": subject,
+                "page_count": len(doc),
+                "metadata_reviewed": False,
+            }
+
+            if not title:
+
+                reasons.append(
+                    "Title was suggested from filename; "
+                    "please verify it."
+                )
+
+            if not author:
+
+                reasons.append(
+                    "Author could not be reliably extracted."
+                )
+
+            if not subject:
+
+                reasons.append(
+                    "Category needs manual review."
+                )
+
+            reasons.append(
+                "Publisher could not be reliably extracted."
+            )
+
+            metadata["review_required"] = True
+
+            metadata["review_reasons"] = list(
+                dict.fromkeys(reasons)
+            )
+
+            return {
+                "status": "needs_review",
+                "stage": "metadata_review",
+                "message": (
+                    "PDF inspected. Please review metadata "
+                    "before processing."
+                ),
+                "metadata": metadata,
+            }
+
+    except Exception as exc:
+
+        logger.exception(
+            "PDF inspection failed."
+        )
+
+        return {
+            "status": "failed",
+            "stage": "inspection",
+            "message": str(exc),
+            "metadata": {
+                "title": "",
+                "author": "",
+                "publisher": "",
+                "category": "",
+                "review_required": True,
+                "review_reasons": [str(exc)],
+            },
+        }
+
+
+# ============================================================
+# 6. OCR ROTATION GEOMETRY
+# ============================================================
+
+def _rotate_image(
+    image: Image.Image,
+    angle: int,
+):
+
+    width, height = image.size
+
+    rotated = image.rotate(
+        angle,
+        expand=True,
+        fillcolor="white",
+    )
+
+    geometry = (
+        width,
+        height,
+        rotated.width,
+        rotated.height,
+        angle,
+    )
+
+    return rotated, geometry
+
+
+def _rotated_to_original(
+    x: float,
+    y: float,
+    geometry,
+):
+
+    width, height, rw, rh, angle = geometry
+
+    original_cx = width / 2
+
+    original_cy = height / 2
+
+    rotated_cx = rw / 2
+
+    rotated_cy = rh / 2
+
+    dx = x - rotated_cx
+
+    dy = y - rotated_cy
+
+    theta = math.radians(angle)
+
+    ox = (
+        math.cos(theta) * dx
+        - math.sin(theta) * dy
+        + original_cx
+    )
+
+    oy = (
+        math.sin(theta) * dx
+        + math.cos(theta) * dy
+        + original_cy
+    )
+
+    return ox, oy
+
+
+# ============================================================
+# 7. OCR URL DETECTION
+# ============================================================
+
+def _ocr_url_candidate(value: str, cfg: PipelineConfig) -> bool:
+    """
+    Match the legacy Latin URL even when OCR splits it into words or
+    makes a small number of character errors.
+    """
+    if _is_old_url(value, cfg):
+        return True
+
+    compact = _normalise(value)
+    if compact.startswith("www"):
+        compact = compact[3:]
+    if compact.endswith("com"):
+        compact = compact[:-3]
+    if len(compact) < 9:
+        return False
+
+    target = "kitabosunnat"
+    score = difflib.SequenceMatcher(None, compact, target).ratio()
+    return score >= cfg.url_fuzzy_threshold
+
+
+def _ocr_url_boxes(
+    page: pymupdf.Page,
+    cfg: PipelineConfig,
+) -> list[dict[str, Any]]:
+    """Find the legacy Kitab-o-Sunnat URL in raster page content.
+
+    Search the whole page (including the cover) at multiple orientations.
+    A 30-degree angle sweep detects vertical and diagonal stamps; cardinal
+    angles also use a threshold image to improve detection on noisy scans.
+    The URL is Latin-script, so this focused pass uses English OCR.
+    Urdu/Arabic remain enabled and validated for the wider library workflow.
+    """
+    scale = cfg.ocr_dpi / 72.0
+    pix = page.get_pixmap(
+        matrix=pymupdf.Matrix(scale, scale),
+        alpha=False,
+    )
+    source = Image.frombytes(
+        "RGB", (pix.width, pix.height), pix.samples
+    )
+
+    gray = ImageOps.autocontrast(ImageOps.grayscale(source))
+    # A second view helps OCR pick up dark stamps on uneven/scanned paper.
+    threshold = gray.point(lambda value: 255 if value >= 175 else 0)
+    image_variants = (("gray", gray), ("threshold", threshold))
+
+    detections: list[dict[str, Any]] = []
+    seen: set[tuple[int, ...]] = set()
+
+    cardinal_angles = {0, 90, 180, 270}
+
+    for variant_name, base_image in image_variants:
+        for angle in cfg.ocr_angles:
+            # Run the threshold pass only at cardinal angles. The grayscale
+            # pass scans every configured angle, including diagonal stamps.
+            if variant_name == "threshold" and angle not in cardinal_angles:
+                continue
+
+            rotated, geometry = _rotate_image(base_image, angle)
+
+            # Sparse-text mode is suitable for stamps placed anywhere on a
+            # page. Normal-orientation PSM 6 also helps dense cover/header text.
+            psm_modes = (11, 6) if angle == 0 and variant_name == "gray" else (11,)
+            for psm in psm_modes:
+                data = pytesseract.image_to_data(
+                    rotated,
+                    lang=cfg.url_ocr_language,
+                    config=f"--oem 3 --psm {psm}",
+                    output_type=Output.DICT,
+                )
+
+                lines: dict[tuple[int, int, int], list[int]] = {}
+                for index, raw in enumerate(data["text"]):
+                    word = (raw or "").strip()
+                    try:
+                        confidence = float(data["conf"][index])
+                    except (TypeError, ValueError):
+                        confidence = -1.0
+                    if not word or confidence < cfg.min_ocr_confidence:
+                        continue
+                    key = (
+                        int(data["block_num"][index]),
+                        int(data["par_num"][index]),
+                        int(data["line_num"][index]),
+                    )
+                    lines.setdefault(key, []).append(index)
+
+                for indexes in lines.values():
+                    # OCR often splits the URL into www / Kitabo / Sunnat / com.
+                    max_window = min(8, len(indexes))
+                    for window_size in range(1, max_window + 1):
+                        for offset in range(len(indexes) - window_size + 1):
+                            candidate_indexes = indexes[offset:offset + window_size]
+                            candidate_text = " ".join(
+                                (data["text"][i] or "").strip()
+                                for i in candidate_indexes
+                            )
+                            if not _ocr_url_candidate(candidate_text, cfg):
+                                continue
+
+                            left = min(int(data["left"][i]) for i in candidate_indexes)
+                            top = min(int(data["top"][i]) for i in candidate_indexes)
+                            right = max(
+                                int(data["left"][i]) + int(data["width"][i])
+                                for i in candidate_indexes
+                            )
+                            bottom = max(
+                                int(data["top"][i]) + int(data["height"][i])
+                                for i in candidate_indexes
+                            )
+
+                            corners = (
+                                _rotated_to_original(left, top, geometry),
+                                _rotated_to_original(right, top, geometry),
+                                _rotated_to_original(right, bottom, geometry),
+                                _rotated_to_original(left, bottom, geometry),
+                            )
+                            x0 = min(point[0] for point in corners) / scale
+                            y0 = min(point[1] for point in corners) / scale
+                            x1 = max(point[0] for point in corners) / scale
+                            y1 = max(point[1] for point in corners) / scale
+                            rect = pymupdf.Rect(x0, y0, x1, y1) & page.rect
+                            if rect.is_empty or rect.width < 5 or rect.height < 3:
+                                continue
+
+                            # Merge near-identical boxes from different OCR passes.
+                            rect_key = tuple(
+                                round(value / 3)
+                                for value in (rect.x0, rect.y0, rect.x1, rect.y1)
+                            )
+                            if rect_key in seen:
+                                continue
+                            seen.add(rect_key)
+                            detections.append({
+                                "rect": rect,
+                                "angle": angle,
+                                "ocr_text": candidate_text,
+                                "method": (
+                                    "ocr"
+                                    if _is_old_url(candidate_text, cfg)
+                                    else "ocr_fuzzy"
+                                ),
+                                "ocr_variant": variant_name,
+                                "psm": psm,
+                            })
+
+    # Keep distinct stamps, but collapse overlapping detections of the same stamp.
+    unique: list[dict[str, Any]] = []
+    for item in detections:
+        if not any(
+            _rects_overlap(item["rect"], existing["rect"])
+            for existing in unique
+        ):
+            unique.append(item)
+    return unique
+
+
+# ============================================================
+# 8. SELECTABLE TEXT DETECTION
+# ============================================================
+
+def _native_text_url_boxes(
+    page: pymupdf.Page,
+    cfg: PipelineConfig,
+) -> list[dict[str, Any]]:
+
+    results = []
+
+    raw = page.get_text("dict")
+
+    for block in raw.get("blocks", []):
+
+        for line in block.get("lines", []):
+
+            for span in line.get("spans", []):
+
+                text = span.get("text", "")
+
+                if not _is_old_url(text, cfg):
+                    continue
+
+                rect = (
+                    pymupdf.Rect(span["bbox"])
+                    & page.rect
+                )
+
+                if rect.is_empty:
+                    continue
+
+                direction = span.get(
+                    "dir",
+                    (1, 0),
+                )
+
+                angle = 0
+
+                if direction and len(direction) >= 2:
+
+                    angle = round(
+                        math.degrees(
+                            math.atan2(
+                                direction[1],
+                                direction[0],
+                            )
+                        )
+                    )
+
+                results.append({
+                    "rect": rect,
+                    "angle": angle,
+                    "ocr_text": text,
+                    "method": "native_text",
+                })
+
+    return results
+
+
+# ============================================================
+# 9. URL REPLACEMENT
+# ============================================================
+
+def _replacement_rect(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    cfg: PipelineConfig,
+) -> pymupdf.Rect:
+
+    pad = cfg.url_padding_points
+
+    return pymupdf.Rect(
+        max(
+            page.rect.x0,
+            rect.x0 - pad,
+        ),
+        max(
+            page.rect.y0,
+            rect.y0 - pad,
+        ),
+        min(
+            page.rect.x1,
+            rect.x1 + pad,
+        ),
+        min(
+            page.rect.y1,
+            rect.y1 + pad,
+        ),
+    )
+
+
+def _replace_detected_urls(
+    page: pymupdf.Page,
+    detections: list[dict[str, Any]],
+    cfg: PipelineConfig,
+) -> list[dict[str, Any]]:
+
+    unique = []
+
+    for item in detections:
+
+        if not any(
+            _rects_overlap(
+                item["rect"],
+                old["rect"],
+            )
+            for old in unique
+        ):
+
+            unique.append(item)
+
+    prepared = []
+
+    for item in unique:
+
+        target = _replacement_rect(
+            page,
+            item["rect"],
+            cfg,
+        )
+
+        page.add_redact_annot(
+            target,
+            fill=(1, 1, 1),
+        )
+
+        prepared.append(
+            (item, target)
+        )
+
+    if prepared:
+
+        page.apply_redactions(
+            images=0,
+            graphics=0,
+            text=0,
+        )
+
+    for item, target in prepared:
+
+        page.draw_rect(
+            target,
+            color=None,
+            fill=(1, 1, 1),
+            overlay=True,
+        )
+
+    results = []
+
+    for item, target in prepared:
+
+        detected_angle = int(item.get("angle", 0)) % 360
+        vertical_stamp = detected_angle in (90, 270)
+
+        # For vertical stamps, rotate the replacement too and size it against
+        # the long side of the detected stamp. PyMuPDF supports these exact
+        # quarter-turn rotations in insert_textbox. Diagonal stamps are erased
+        # using their detected area and receive a horizontal replacement.
+        available_width = target.height if vertical_stamp else target.width
+        available_height = target.width if vertical_stamp else target.height
+
+        fontsize = min(
+            10.0,
+            max(4.5, available_height * 0.78),
+        )
+
+        width_based_size = (
+            available_width
+            / max(len(cfg.website_text) * 0.58, 1)
+        )
+
+        fontsize = max(
+            4.0,
+            min(fontsize, width_based_size),
+        )
+
+        inserted = page.insert_textbox(
+            target,
+            cfg.website_text,
+            fontsize=fontsize,
+            fontname="helv",
+            color=(0.02, 0.20, 0.15),
+            align=pymupdf.TEXT_ALIGN_CENTER,
+            rotate=detected_angle if detected_angle in (90, 180, 270) else 0,
+            overlay=True,
+        )
+
+        success = inserted >= 0
+
+        results.append({
+            "method": item["method"],
+            "old_text": item["ocr_text"],
+            "bbox": _json_rect(item["rect"]),
+            "old_url_erased": True,
+            "replacement_inserted": success,
+            "replacement": (
+                cfg.website_text
+                if success
+                else None
+            ),
+            "manual_review_required": not success,
+            "angle_search": item.get(
+                "angle",
+                0,
+            ),
+            "note": (
+                "Replacement inserted."
+                if success
+                else (
+                    "Old URL covered, but replacement "
+                    "did not fit. Manual review required."
+                )
+            ),
+        })
+
+    return results
+
+
+# ============================================================
+# 10. FOOTER REPLACEMENT
+# ============================================================
+
+def _replace_footer_band(
+    page: pymupdf.Page,
+    cfg: PipelineConfig,
+) -> dict[str, Any]:
+
+    if not cfg.replace_footer_band:
+
+        return {
+            "cleared": False,
+            "url_inserted": False,
+        }
+
+    band_height = (
+        page.rect.height
+        * cfg.footer_band_fraction
+    )
+
+    footer_band = pymupdf.Rect(
+        page.rect.x0,
+        page.rect.y1 - band_height,
+        page.rect.x1,
+        page.rect.y1,
+    )
+
+    page.draw_rect(
+        footer_band,
+        color=None,
+        fill=(1, 1, 1),
+        overlay=True,
+    )
+
+    inserted = False
+
+    if cfg.insert_footer_url:
+
+        text_rect = pymupdf.Rect(
+            page.rect.x0 + 20,
+            page.rect.y1 - min(
+                24,
+                band_height * 0.70,
+            ),
+            page.rect.x1 - 20,
+            page.rect.y1 - 6,
+        )
+
+        result = page.insert_textbox(
+            text_rect,
+            cfg.footer_text,
+            fontsize=8,
+            fontname="helv",
+            color=(0.02, 0.20, 0.15),
+            align=pymupdf.TEXT_ALIGN_CENTER,
+            overlay=True,
+        )
+
+        inserted = result >= 0
+
+    return {
+        "cleared": True,
+        "url_inserted": inserted,
+        "band_bbox": _json_rect(footer_band),
+        "note": (
+            "The configured bottom band was covered. "
+            "Page numbers and body content inside this band "
+            "may also be covered."
+        ),
+    }
+
+
+# ============================================================
+# 11. HEADER REPORT
+# ============================================================
+
+def _header_report(
+    page: pymupdf.Page,
+    detections: list[dict[str, Any]],
+    cfg: PipelineConfig,
+) -> dict[str, Any]:
+
+    if not cfg.replace_old_header_url:
+
+        return {
+            "old_header_found": False,
+            "replacement_handled": False,
+        }
+
+    header_limit = (
+        page.rect.y0
+        + page.rect.height * 0.15
+    )
+
+    found = any(
+        item["rect"].y0 <= header_limit
+        for item in detections
+    )
+
+    return {
+        "old_header_found": found,
+        "replacement_handled": found,
+        "note": (
+            "Header URL replacement is handled by "
+            "the page URL replacement routine."
+            if found
+            else "No old header URL detected."
+        ),
+    }
+
+
+# ============================================================
+# 12. DISCLAIMER PAGE REPLACEMENT
+# ============================================================
+
+def _insert_disclaimer(
+    doc: pymupdf.Document,
+    image_path: Path,
+) -> dict[str, Any]:
+
+    if not image_path.exists():
+
+        raise FileNotFoundError(
+            f"Disclaimer image not found: {image_path}"
+        )
+
+    with Image.open(image_path) as image:
+
+        image_width, image_height = image.size
+
+    if (
+        image_width <= 0
+        or image_height <= 0
+    ):
+
+        raise ValueError(
+            "Disclaimer image dimensions are invalid."
+        )
+
+    if len(doc) >= 2:
+
+        old_page = doc[1]
+
+        page_width = old_page.rect.width
+
+        page_height = old_page.rect.height
+
+        rotation = old_page.rotation
+
+        doc.delete_page(1)
+
+    else:
+
+        first_page = doc[0]
+
+        page_width = first_page.rect.width
+
+        page_height = first_page.rect.height
+
+        rotation = 0
+
+    new_page = doc.new_page(
+        pno=1,
+        width=page_width,
+        height=page_height,
+    )
+
+    image_ratio = (
+        image_width / image_height
+    )
+
+    page_ratio = (
+        page_width / page_height
+    )
+
+    if image_ratio > page_ratio:
+
+        draw_width = page_width
+
+        draw_height = (
+            draw_width / image_ratio
+        )
+
+    else:
+
+        draw_height = page_height
+
+        draw_width = (
+            draw_height * image_ratio
+        )
+
+    x0 = (
+        page_width - draw_width
+    ) / 2
+
+    y0 = (
+        page_height - draw_height
+    ) / 2
+
+    target = pymupdf.Rect(
+        x0,
+        y0,
+        x0 + draw_width,
+        y0 + draw_height,
+    )
+
+    new_page.insert_image(
+        target,
+        filename=str(image_path),
+        keep_proportion=True,
+        overlay=True,
+    )
+
+    if rotation:
+
+        new_page.set_rotation(rotation)
+
+    return {
+        "page": 2,
+        "image": str(image_path),
+        "page_size": [
+            round(page_width, 2),
+            round(page_height, 2),
+        ],
+        "image_bbox": _json_rect(target),
+        "replaced_existing_page": True,
+        "fit": "contain",
+    }
+
+
+# ============================================================
+# 13. MAIN PROCESSING FUNCTION WITH LIVE PROGRESS
+# ============================================================
+
+def process_pdf(
+    input_pdf: str | Path,
+    output_pdf: str | Path,
+    disclaimer_image_path: str | Path | None = None,
+    config: Optional[PipelineConfig] = None,
+    progress_callback: Optional[
+        Callable[[int, str, str], None]
+    ] = None,
+) -> dict[str, Any]:
+    """
+    Process one PDF and report live progress.
+
+    Existing calls remain compatible:
+
+        process_pdf(input_path, output_path)
+
+    Progress callback:
+
+        progress_callback(progress, stage, message)
+
+    Progress is an integer from 0 to 100.
+    """
+
+    cfg = config or PipelineConfig()
+
+    input_path = Path(input_pdf)
+
+    output_path = Path(output_pdf)
+
+    disclaimer_path = (
+        Path(disclaimer_image_path)
+        if disclaimer_image_path
+        else _default_disclaimer_path()
+    )
+
+    report: dict[str, Any] = {
+        "status": "failed",
+        "stage": "initialization",
+        "progress": 0,
+        "message": "",
+        "input": str(input_path),
+        "output_path": str(output_path),
+        "original_pages": 0,
+        "final_pages": 0,
+        "disclaimer": None,
+        "pages": [],
+        "warnings": [],
+        "manual_review_required": False,
+        "ocr_engine": None,
+    }
+
+    doc = None
+
+    temp_output = output_path.with_name(
+        output_path.stem
+        + ".processing.tmp.pdf"
+    )
+
+    # --------------------------------------------------------
+    # PROGRESS NOTIFICATION HELPER
+    # --------------------------------------------------------
+
+    def notify(
+        progress: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        """
+        Update report and notify the API callback.
+
+        Callback errors are logged but do not stop PDF processing.
+        """
+
+        safe_progress = max(
+            0,
+            min(100, int(progress)),
+        )
+
+        report["progress"] = safe_progress
+
+        report["stage"] = stage
+
+        report["message"] = message
+
+        logger.info(
+            "PDF progress: %s%% | stage=%s | %s",
+            safe_progress,
+            stage,
+            message,
+        )
+
+        if progress_callback is None:
+            return
+
+        try:
+
+            progress_callback(
+                safe_progress,
+                stage,
+                message,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Progress callback failed at %s%%.",
+                safe_progress,
+            )
+
+    try:
+
+        # ----------------------------------------------------
+        # 1. INITIALIZATION
+        # ----------------------------------------------------
+
+        notify(
+            0,
+            "initialization",
+            "Initializing PDF processing.",
+        )
+
+        if not input_path.exists():
+
+            raise FileNotFoundError(
+                f"Input PDF not found: {input_path}"
+            )
+
+        if input_path.resolve() == output_path.resolve():
+
+            raise ValueError(
+                "Input and output paths must be different."
+            )
+
+        if not disclaimer_path.exists():
+
+            raise FileNotFoundError(
+                f"Disclaimer image not found: {disclaimer_path}"
+            )
+
+        # ----------------------------------------------------
+        # 2. TESSERACT VALIDATION
+        # ----------------------------------------------------
+
+        notify(
+            5,
+            "ocr_validation",
+            "Validating Tesseract OCR and language data.",
+        )
+
+        report["ocr_engine"] = _check_tesseract(cfg)
+
+        # ----------------------------------------------------
+        # 3. PREPARE OUTPUT DIRECTORY
+        # ----------------------------------------------------
+
+        output_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        notify(
+            10,
+            "opening_pdf",
+            "Opening original PDF.",
+        )
+
+        # ----------------------------------------------------
+        # 4. OPEN ORIGINAL PDF
+        # ----------------------------------------------------
+
+        doc = pymupdf.open(input_path)
+
+        if not doc.is_pdf or len(doc) == 0:
+
+            raise ValueError(
+                "Input PDF is invalid or empty."
+            )
+
+        report["original_pages"] = len(doc)
+
+        # ----------------------------------------------------
+        # 5. DISCLAIMER REPLACEMENT
+        # ----------------------------------------------------
+
+        notify(
+            15,
+            "disclaimer_replacement",
+            "Replacing or inserting the disclaimer page.",
+        )
+
+        report["disclaimer"] = _insert_disclaimer(
+            doc,
+            disclaimer_path,
+        )
+
+        # ----------------------------------------------------
+        # 6. PAGE-WISE OCR AND BRANDING
+        # ----------------------------------------------------
+
+        total_pages = len(doc)
+
+        report["stage"] = "branding_and_ocr"
+
+        notify(
+            20,
+            "branding_and_ocr",
+            f"Starting OCR and branding for {total_pages} pages.",
+        )
+
+        for page_index in range(total_pages):
+
+            page = doc[page_index]
+
+            page_number = page_index + 1
+
+            # -----------------------------------------------
+            # Progress before processing this page.
+            # -----------------------------------------------
+
+            page_start_progress = (
+                20
+                + int(
+                    60 * page_index / max(total_pages, 1)
+                )
+            )
+
+            notify(
+                page_start_progress,
+                "branding_and_ocr",
+                (
+                    f"Processing page {page_number} "
+                    f"of {total_pages}."
+                ),
+            )
+
+            # -----------------------------------------------
+            # Preserve supplied disclaimer page.
+            # -----------------------------------------------
+
+            if page_number == 2:
+
+                report["pages"].append({
+                    "page": 2,
+                    "role": "disclaimer",
+                    "old_urls_replaced": 0,
+                    "footer": {
+                        "cleared": False,
+                        "note": (
+                            "Supplied disclaimer design preserved."
+                        ),
+                    },
+                    "manual_review_required": False,
+                })
+
+                page_progress = (
+                    20
+                    + int(
+                        60 * (page_index + 1)
+                        / max(total_pages, 1)
+                    )
+                )
+
+                notify(
+                    page_progress,
+                    "branding_and_ocr",
+                    (
+                        f"Disclaimer page preserved. "
+                        f"Completed page {page_number} "
+                        f"of {total_pages}."
+                    ),
+                )
+
+                continue
+
+            page_report: dict[str, Any] = {
+                "page": page_number,
+                "role": (
+                    "first_page"
+                    if page_number == 1
+                    else "book_content"
+                ),
+            }
+
+            # -----------------------------------------------
+            # 6A. SELECTABLE TEXT DETECTION
+            # -----------------------------------------------
+
+            native = _native_text_url_boxes(
+                page,
+                cfg,
+            )
+
+            # -----------------------------------------------
+            # 6B. SCANNED / IMAGE STAMP DETECTION
+            # -----------------------------------------------
+
+            try:
+
+                ocr = _ocr_url_boxes(
+                    page,
+                    cfg,
+                )
+
+            except Exception as exc:
+
+                ocr = []
+
+                page_report["ocr_error"] = str(exc)
+
+                page_report["manual_review_required"] = True
+
+                report["warnings"].append(
+                    f"Page {page_number}: OCR failed: {exc}"
+                )
+
+                logger.exception(
+                    "OCR failed on page %s",
+                    page_number,
+                )
+
+            detections = native + ocr
+
+            # -----------------------------------------------
+            # 6C. REPLACE DETECTED OLD WEBSITE URLS
+            # -----------------------------------------------
+
+            replacements = _replace_detected_urls(
+                page,
+                detections,
+                cfg,
+            )
+
+            # -----------------------------------------------
+            # 6D. HEADER REPORT
+            # -----------------------------------------------
+
+            header = _header_report(
+                page,
+                detections,
+                cfg,
+            )
+
+            # -----------------------------------------------
+            # 6E. FOOTER REPLACEMENT
+            # -----------------------------------------------
+
+            footer = _replace_footer_band(
+                page,
+                cfg,
+            )
+
+            # -----------------------------------------------
+            # 6F. MANUAL REVIEW CALCULATION
+            # -----------------------------------------------
+
+            manual_review = (
+                any(
+                    item["manual_review_required"]
+                    for item in replacements
+                )
+                or bool(
+                    page_report.get("ocr_error")
+                )
+                or (
+                    cfg.insert_footer_url
+                    and not footer.get(
+                        "url_inserted",
+                        False,
+                    )
+                )
+            )
+
+            page_report.update({
+                "old_urls_replaced": len(replacements),
+                "detections": replacements,
+                "header": header,
+                "footer": footer,
+                "manual_review_required": manual_review,
+            })
+
+            if manual_review:
+
+                report["manual_review_required"] = True
+
+            report["pages"].append(
+                page_report
+            )
+
+            # -----------------------------------------------
+            # 6G. SAVE PAGE-WISE PROGRESS
+            # -----------------------------------------------
+
+            page_progress = (
+                20
+                + int(
+                    60 * (page_index + 1)
+                    / max(total_pages, 1)
+                )
+            )
+
+            notify(
+                page_progress,
+                "branding_and_ocr",
+                (
+                    f"Completed page {page_number} "
+                    f"of {total_pages}. "
+                    f"Old URLs replaced: {len(replacements)}."
+                ),
+            )
+
+        # ----------------------------------------------------
+        # 7. SAVE TEMPORARY OUTPUT
+        # ----------------------------------------------------
+
+        notify(
+            85,
+            "saving",
+            "Saving processed PDF.",
+        )
+
+        if temp_output.exists():
+
+            temp_output.unlink()
+
+        doc.save(
+            temp_output,
+            garbage=4,
+            deflate=True,
+            clean=True,
+        )
+
+        doc.close()
+
+        doc = None
+
+        # Move temporary file to final output.
+        temp_output.replace(output_path)
+
+        # ----------------------------------------------------
+        # 8. VERIFY GENERATED PDF
+        # ----------------------------------------------------
+
+        notify(
+            95,
+            "verification",
+            "Verifying generated PDF and disclaimer page.",
+        )
+
+        with pymupdf.open(output_path) as verify_doc:
+
+            report["final_pages"] = len(
+                verify_doc
+            )
+
+            if len(verify_doc) < 2:
+
+                raise RuntimeError(
+                    "Output verification failed: "
+                    "disclaimer page is missing."
+                )
+
+            if (
+                len(verify_doc)
+                != report["original_pages"]
+            ):
+
+                report["warnings"].append(
+                    "Final page count differs from original."
+                )
+
+        # ----------------------------------------------------
+        # 9. PROCESSING COMPLETED
+        # ----------------------------------------------------
+
+        report["status"] = "completed"
+
+        report["output_path"] = str(
+            output_path
+        )
+
+        notify(
+            100,
+            "completed",
+            (
+                "PDF processing completed. "
+                "Review the generated PDF and page-wise report."
+            ),
+        )
+
+        return report
+
+    except Exception as exc:
+
+        logger.exception(
+            "PDF processing failed: %s",
+            input_path,
+        )
+
+        report["status"] = "failed"
+
+        report["manual_review_required"] = True
+
+        notify(
+            report.get("progress", 0),
+            "failed",
+            str(exc),
+        )
+
+        try:
+
+            if temp_output.exists():
+
+                temp_output.unlink()
+
+        except OSError:
+
+            logger.warning(
+                "Could not remove temporary output: %s",
+                temp_output,
+            )
+
+        return report
+
+    finally:
+
+        if doc is not None:
+
+            doc.close()

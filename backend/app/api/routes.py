@@ -1,8 +1,11 @@
+
 """API routes for AsariyaForum PDF Bulk Migration Utility."""
 
 import json
 import uuid
+import logging
 from pathlib import Path
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -14,6 +17,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings, storage_path
 from app.core.database import get_db
@@ -22,6 +26,7 @@ from app.services.pipeline import inspect_pdf, process_pdf
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------
@@ -39,13 +44,48 @@ class MetadataReview(BaseModel):
 # HELPER FUNCTIONS
 # ---------------------------------------------------------
 
+def safe_metadata_json(metadata: dict) -> str:
+    """Serialize metadata while preserving Urdu and Arabic."""
+
+    return json.dumps(
+        metadata,
+        ensure_ascii=False,
+    )
+
+
+def parse_metadata(metadata_json: str | None) -> dict:
+    """Safely parse job metadata JSON."""
+
+    try:
+        result = json.loads(metadata_json or "{}")
+
+        if isinstance(result, dict):
+            return result
+
+    except (json.JSONDecodeError, TypeError):
+        logger.exception("Could not parse job metadata JSON.")
+
+    return {}
+
+
+def is_meaningful_metadata_value(value: str) -> bool:
+    """
+    Reject blank values and numeric/symbol-only OCR garbage.
+    Supports Urdu, Arabic, English and other Unicode letters.
+    """
+
+    cleaned = (value or "").strip()
+
+    return bool(cleaned) and any(
+        character.isalpha()
+        for character in cleaned
+    )
+
+
 def serialize(job: MigrationJobRecord) -> dict:
     """Convert a database job record into an API response."""
 
-    try:
-        metadata = json.loads(job.metadata_json or "{}")
-    except (json.JSONDecodeError, TypeError):
-        metadata = {}
+    metadata = parse_metadata(job.metadata_json)
 
     output_available = bool(
         job.output_path
@@ -58,6 +98,7 @@ def serialize(job: MigrationJobRecord) -> dict:
         "size_bytes": job.size_bytes,
         "status": job.status,
         "stage": job.stage,
+        "progress": int(job.progress or 0),
         "message": job.message,
         "metadata": metadata,
         "output_available": output_available,
@@ -75,7 +116,10 @@ def get_job_or_404(
 ) -> MigrationJobRecord:
     """Retrieve a job or raise HTTP 404."""
 
-    job = db.get(MigrationJobRecord, job_id)
+    job = db.get(
+        MigrationJobRecord,
+        job_id,
+    )
 
     if job is None:
         raise HTTPException(
@@ -86,13 +130,26 @@ def get_job_or_404(
     return job
 
 
-def safe_metadata_json(metadata: dict) -> str:
-    """Serialize metadata while preserving Urdu and other Unicode text."""
+def get_safe_filename(filename: str) -> str:
+    """Remove directory components from an uploaded filename."""
 
-    return json.dumps(
-        metadata,
-        ensure_ascii=False,
-    )
+    normalized = filename.replace("\\", "/")
+
+    return Path(normalized).name[:200]
+
+
+def get_upload_limit_bytes() -> int:
+    """Return configured maximum upload size in bytes."""
+
+    try:
+        limit_mb = int(settings.max_upload_mb)
+    except (TypeError, ValueError):
+        limit_mb = 100
+
+    if limit_mb <= 0:
+        limit_mb = 100
+
+    return limit_mb * 1024 * 1024
 
 
 # ---------------------------------------------------------
@@ -115,14 +172,34 @@ def health():
 def list_jobs(
     db: Session = Depends(get_db),
 ):
-    jobs = (
-        db.query(MigrationJobRecord)
-        .order_by(MigrationJobRecord.created_at.desc())
-        .limit(500)
-        .all()
-    )
+    """Return the latest migration jobs with progress."""
 
-    return [serialize(job) for job in jobs]
+    try:
+
+        jobs = (
+            db.query(MigrationJobRecord)
+            .order_by(
+                MigrationJobRecord.created_at.desc()
+            )
+            .limit(500)
+            .all()
+        )
+
+        return [
+            serialize(job)
+            for job in jobs
+        ]
+
+    except SQLAlchemyError:
+
+        logger.exception(
+            "Could not retrieve migration jobs."
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not retrieve migration jobs.",
+        )
 
 
 # ---------------------------------------------------------
@@ -134,7 +211,17 @@ async def upload_files(
     files: list[UploadFile] = File(...),
     db: Session = Depends(get_db),
 ):
+    """Upload multiple PDFs and inspect their metadata."""
+
+    if not files:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Please select at least one PDF.",
+        )
+
     root = storage_path()
+
     staging = root / "staging"
 
     staging.mkdir(
@@ -145,88 +232,162 @@ async def upload_files(
     created_jobs = []
     created_paths = []
 
+    max_upload_bytes = get_upload_limit_bytes()
+
     try:
+
         for file in files:
+
             original_name = file.filename or ""
 
-            # Only accept PDF files.
-            if (
-                not original_name
-                or not original_name.lower().endswith(".pdf")
-            ):
-                continue
+            safe_filename = get_safe_filename(
+                original_name
+            )
 
-            # Use only the filename, never the supplied directory path.
-            safe_filename = Path(original_name).name[:200]
-
+            # Validate filename.
             if not safe_filename:
-                continue
 
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "An uploaded file has no valid filename."
+                    ),
+                )
+
+            # Validate PDF extension.
+            if not safe_filename.lower().endswith(".pdf"):
+
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{safe_filename} is not a PDF file. "
+                        "Only PDF files are accepted."
+                    ),
+                )
+
+            # Create unique staging path.
             job_id = str(uuid.uuid4())
+
             destination = staging / f"{job_id}.pdf"
+
+            created_paths.append(destination)
+
             size = 0
 
+            # Save uploaded file in chunks.
             try:
+
                 with destination.open("wb") as output:
+
                     while True:
-                        chunk = await file.read(1024 * 1024)
+
+                        chunk = await file.read(
+                            1024 * 1024
+                        )
 
                         if not chunk:
                             break
 
                         size += len(chunk)
 
-                        # Enforce the configured upload limit.
-                        if (
-                            size
-                            > settings.max_upload_mb * 1024 * 1024
-                        ):
+                        if size > max_upload_bytes:
+
+                            limit_mb = (
+                                max_upload_bytes
+                                // (1024 * 1024)
+                            )
+
                             raise HTTPException(
                                 status_code=413,
                                 detail=(
-                                    f"{safe_filename} exceeds the "
-                                    f"{settings.max_upload_mb} MB "
-                                    "upload limit."
+                                    f"{safe_filename} exceeds "
+                                    f"the {limit_mb} MB upload limit."
                                 ),
                             )
 
                         output.write(chunk)
 
                 if size == 0:
+
                     raise HTTPException(
                         status_code=400,
                         detail=f"{safe_filename} is empty.",
                     )
 
-                # IMPORTANT:
-                # Pass the original filename so metadata extraction
-                # does not mistake the UUID staging filename for a title.
-                result = inspect_pdf(
-                    destination,
-                    original_filename=safe_filename,
-                )
+                # Inspect PDF and extract metadata.
+                try:
+
+                    result = inspect_pdf(
+                        destination,
+                        original_filename=safe_filename,
+                    )
+
+                except Exception as exc:
+
+                    logger.exception(
+                        "PDF inspection failed: %s",
+                        safe_filename,
+                    )
+
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"Could not inspect {safe_filename}. "
+                            f"Inspection error: {str(exc)}"
+                        ),
+                    )
+
+                if not isinstance(result, dict):
+
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"PDF inspection returned an invalid "
+                            f"response for {safe_filename}."
+                        ),
+                    )
 
                 if result.get("status") == "failed":
-                    destination.unlink(missing_ok=True)
 
                     raise HTTPException(
                         status_code=422,
                         detail=(
                             f"Could not inspect {safe_filename}: "
-                            f"{result.get('message', 'Invalid PDF.')}"
+                            f"{result.get('message') or 'Invalid PDF.'}"
                         ),
                     )
 
-                metadata = result.get("metadata") or {}
+                # Normalize extracted metadata.
+                metadata = result.get("metadata")
 
-                # Ensure the expected metadata fields always exist.
+                if not isinstance(metadata, dict):
+                    metadata = {}
+
+                metadata = dict(metadata)
+
                 metadata.setdefault("title", "")
                 metadata.setdefault("author", "")
                 metadata.setdefault("publisher", "")
                 metadata.setdefault("category", "")
-                metadata.setdefault("review_required", True)
-                metadata.setdefault("review_reasons", [])
 
+                metadata.setdefault(
+                    "review_required",
+                    True,
+                )
+
+                metadata.setdefault(
+                    "review_reasons",
+                    [],
+                )
+
+                if not isinstance(
+                    metadata.get("review_reasons"),
+                    list,
+                ):
+
+                    metadata["review_reasons"] = []
+
+                # Create database record.
                 job = MigrationJobRecord(
                     id=job_id,
                     filename=safe_filename,
@@ -239,21 +400,33 @@ async def upload_files(
                         "stage",
                         "metadata_review",
                     ),
-                    message=result.get("message", ""),
-                    input_path=str(destination.resolve()),
-                    metadata_json=safe_metadata_json(metadata),
+                    progress=0,
+                    message=result.get(
+                        "message",
+                        "PDF uploaded and inspected.",
+                    ),
+                    input_path=str(
+                        destination.resolve()
+                    ),
+                    metadata_json=safe_metadata_json(
+                        metadata
+                    ),
                 )
 
                 db.add(job)
+
                 db.flush()
 
-                created_paths.append(destination)
-                created_jobs.append(serialize(job))
+                created_jobs.append(
+                    serialize(job)
+                )
 
             finally:
+
                 await file.close()
 
         if not created_jobs:
+
             raise HTTPException(
                 status_code=400,
                 detail="Upload one or more valid PDF files.",
@@ -261,21 +434,63 @@ async def upload_files(
 
         db.commit()
 
+        # Refresh response records after commit.
+        for job_data in created_jobs:
+
+            saved_job = db.get(
+                MigrationJobRecord,
+                job_data["id"],
+            )
+
+            if saved_job:
+                job_data.update(
+                    serialize(saved_job)
+                )
+
         return {
             "jobs": created_jobs,
             "count": len(created_jobs),
-            "message": "PDF upload and inspection completed.",
+            "message": (
+                "PDF upload and inspection completed."
+            ),
         }
 
-    except Exception:
+    except HTTPException:
+
         db.rollback()
 
-        # Remove newly uploaded files if the database transaction fails.
-        # Existing previously uploaded jobs are not affected.
         for path in created_paths:
             path.unlink(missing_ok=True)
 
         raise
+
+    except Exception as exc:
+
+        db.rollback()
+
+        logger.exception(
+            "Bulk PDF upload failed."
+        )
+
+        for path in created_paths:
+            path.unlink(missing_ok=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Bulk PDF upload failed. "
+                f"Error: {str(exc)}"
+            ),
+        )
+
+    finally:
+
+        for file in files:
+
+            try:
+                await file.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------
@@ -288,67 +503,140 @@ def save_metadata(
     data: MetadataReview,
     db: Session = Depends(get_db),
 ):
-    job = get_job_or_404(job_id, db)
+    """Save manually reviewed book metadata."""
 
-    try:
-        metadata = json.loads(job.metadata_json or "{}")
-    except (json.JSONDecodeError, TypeError):
-        metadata = {}
+    job = get_job_or_404(
+        job_id,
+        db,
+    )
 
-    # Update the reviewed fields without deleting other metadata.
+    if job.status == "processing":
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Metadata cannot be changed while "
+                "this PDF is processing."
+            ),
+        )
+
+    metadata = parse_metadata(
+        job.metadata_json
+    )
+
     metadata["title"] = data.title.strip()
     metadata["author"] = data.author.strip()
     metadata["publisher"] = data.publisher.strip()
     metadata["category"] = data.category.strip()
+
     metadata["metadata_reviewed"] = True
 
-    required_fields = (
-        metadata["title"],
-        metadata["author"],
-        metadata["publisher"],
-        metadata["category"],
-    )
-
-    metadata["review_required"] = not all(
-        value.strip() for value in required_fields
-    )
-
-    # Remove reasons that are no longer applicable.
-    reasons = list(metadata.get("review_reasons", []))
-
-    field_reason_map = {
-        "title": "Confirm title",
-        "author": "Author not confidently detected",
-        "publisher": "Publisher not confidently detected",
-        "category": "Confirm category",
+    field_labels = {
+        "title": "Title",
+        "author": "Author",
+        "publisher": "Publisher",
+        "category": "Category",
     }
 
-    for field, reason in field_reason_map.items():
-        if metadata.get(field):
-            reasons = [
-                item for item in reasons
-                if item != reason
-            ]
-
-    if metadata.get("ocr_used"):
-        if "OCR used; verify extracted metadata" not in reasons:
-            reasons.append("OCR used; verify extracted metadata")
-
-    metadata["review_reasons"] = reasons
-
-    job.metadata_json = safe_metadata_json(metadata)
-
-    job.message = (
-        "Metadata saved. Some fields still need review."
-        if metadata["review_required"]
-        else "Metadata saved. Please verify the extracted information."
+    reasons = metadata.get(
+        "review_reasons",
+        [],
     )
 
+    if not isinstance(reasons, list):
+        reasons = []
+
+    field_reason_prefixes = (
+        "Title ",
+        "Author ",
+        "Publisher ",
+        "Category ",
+        "Confirm title",
+        "Confirm category",
+    )
+
+    reasons = [
+        item
+        for item in reasons
+        if not (
+            isinstance(item, str)
+            and item.startswith(
+                field_reason_prefixes
+            )
+        )
+    ]
+
+    invalid_fields = []
+
+    for field, label in field_labels.items():
+
+        value = metadata.get(field, "")
+
+        if not is_meaningful_metadata_value(value):
+
+            invalid_fields.append(field)
+
+            if not value.strip():
+
+                reasons.append(
+                    f"{label} is missing; please enter it."
+                )
+
+            else:
+
+                reasons.append(
+                    f"{label} appears to contain numeric "
+                    "or invalid OCR text; please correct it."
+                )
+
+    metadata["review_required"] = bool(
+        invalid_fields
+    )
+
+    metadata["review_reasons"] = list(
+        dict.fromkeys(reasons)
+    )
+
+    job.metadata_json = safe_metadata_json(
+        metadata
+    )
+
+    # Reset progress when metadata is reviewed again.
+    job.progress = 0
+
+    if metadata["review_required"]:
+
+        job.stage = "metadata_review"
+
+        job.message = (
+            "Metadata saved, but one or more fields are blank "
+            "or invalid. Please correct them before processing."
+        )
+
+    else:
+
+        job.stage = "ready_to_process"
+
+        job.message = (
+            "Metadata saved and required fields passed basic "
+            "validation. Please verify the book details before processing."
+        )
+
     try:
+
         db.commit()
+
         db.refresh(job)
-    except Exception:
+
+    except SQLAlchemyError:
+
         db.rollback()
+
+        logger.exception(
+            "Metadata save failed for job %s",
+            job_id,
+        )
+
         raise HTTPException(
             status_code=500,
             detail="Could not save metadata.",
@@ -366,47 +654,71 @@ def process_job(
     job_id: str,
     db: Session = Depends(get_db),
 ):
-    job = get_job_or_404(job_id, db)
+    """Process a reviewed PDF and save live progress."""
 
-    # Do not start processing when the input file is missing.
+    job = get_job_or_404(
+        job_id,
+        db,
+    )
+
     input_path = Path(job.input_path)
 
     if not input_path.is_file():
+
         raise HTTPException(
             status_code=404,
-            detail="The original uploaded PDF could not be found.",
+            detail=(
+                "The original uploaded PDF could not be found."
+            ),
         )
 
-    # Check whether the metadata needs review.
-    try:
-        metadata = json.loads(job.metadata_json or "{}")
-    except (json.JSONDecodeError, TypeError):
-        metadata = {}
+    metadata = parse_metadata(
+        job.metadata_json
+    )
 
     if metadata.get("review_required", True):
+
         raise HTTPException(
             status_code=409,
             detail=(
                 "Metadata review is required before processing. "
-                "Please review the title, author, publisher and category."
+                "Please review the title, author, publisher "
+                "and category."
             ),
         )
 
-    # Update the status before processing starts.
+    if job.status == "processing":
+
+        raise HTTPException(
+            status_code=409,
+            detail="This PDF is already being processed.",
+        )
+
+    # Initialize processing state.
     job.status = "processing"
-    job.stage = "watermarking"
-    job.message = "PDF branding and watermarking started."
+    job.stage = "initialization"
+    job.progress = 0
+
+    job.message = (
+        "PDF processing started. Preparing OCR and branding."
+    )
 
     try:
+
         db.commit()
-    except Exception:
+        db.refresh(job)
+
+    except SQLAlchemyError:
+
         db.rollback()
+
         raise HTTPException(
             status_code=500,
-            detail="Could not update the processing status.",
+            detail="Could not update processing status.",
         )
 
     output_directory = storage_path() / "output"
+
     output_directory.mkdir(
         parents=True,
         exist_ok=True,
@@ -417,52 +729,213 @@ def process_job(
         / f"{job.id}_asariyaforum.pdf"
     )
 
+    # -----------------------------------------------------
+    # REAL-TIME DATABASE PROGRESS CALLBACK
+    # -----------------------------------------------------
+
+    def update_progress(
+        progress: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        """
+        Called by pipeline.py after processing milestones
+        and after each PDF page.
+
+        Each update is committed so another /jobs request
+        can read the latest percentage.
+        """
+
+        safe_progress = max(
+            0,
+            min(100, int(progress)),
+        )
+
+        try:
+
+            db.query(
+                MigrationJobRecord
+            ).filter(
+                MigrationJobRecord.id == job_id
+            ).update(
+                {
+                    MigrationJobRecord.progress: safe_progress,
+                    MigrationJobRecord.stage: stage,
+                    MigrationJobRecord.message: message,
+                },
+                synchronize_session=False,
+            )
+
+            db.commit()
+
+        except SQLAlchemyError:
+
+            db.rollback()
+
+            logger.exception(
+                "Could not save progress for job %s",
+                job_id,
+            )
+
+    # -----------------------------------------------------
+    # PROCESS PDF
+    # -----------------------------------------------------
+
     try:
+
+        logger.info(
+            "Starting PDF pipeline for job %s (%s)",
+            job_id,
+            job.filename,
+        )
+
         result = process_pdf(
             input_path,
             output_path,
+            progress_callback=update_progress,
         )
 
+        if not isinstance(result, dict):
+
+            raise RuntimeError(
+                "PDF pipeline returned an invalid result."
+            )
+
     except Exception as exc:
+
+        logger.exception(
+            "PDF processing failed for job %s",
+            job_id,
+        )
+
+        job = get_job_or_404(
+            job_id,
+            db,
+        )
+
         job.status = "failed"
-        job.stage = "processing"
-        job.message = f"PDF processing failed: {exc}"
+        job.stage = "failed"
+
+        job.message = (
+            f"PDF processing failed: {str(exc)}"
+        )
 
         try:
+
             db.commit()
-        except Exception:
+            db.refresh(job)
+
+        except SQLAlchemyError:
+
             db.rollback()
 
-        return serialize(job)
+        raise HTTPException(
+            status_code=500,
+            detail=job.message,
+        )
 
-    job.status = result.get("status", "failed")
-    job.stage = result.get("stage", "processing")
-    job.message = result.get("message", "")
+    # -----------------------------------------------------
+    # SAVE FINAL PROCESSING RESULT
+    # -----------------------------------------------------
 
-    if (
-        result.get("status") == "completed"
-        and result.get("output_path")
-    ):
-        final_path = Path(result["output_path"])
+    logger.info(
+        "PDF pipeline finished for job %s "
+        "with status=%s stage=%s",
+        job_id,
+        result.get("status"),
+        result.get("stage"),
+    )
+
+    job = get_job_or_404(
+        job_id,
+        db,
+    )
+
+    job.status = result.get(
+        "status",
+        "failed",
+    )
+
+    job.stage = result.get(
+        "stage",
+        "processing",
+    )
+
+    job.message = result.get(
+        "message",
+        "",
+    )
+
+    reported_progress = result.get(
+        "progress",
+        job.progress or 0,
+    )
+
+    job.progress = max(
+        0,
+        min(100, int(reported_progress)),
+    )
+
+    if job.status == "completed":
+
+        result_output_path = result.get(
+            "output_path"
+        )
+
+        if result_output_path:
+
+            final_path = Path(
+                result_output_path
+            )
+
+        else:
+
+            final_path = output_path
 
         if final_path.is_file():
-            job.output_path = str(final_path.resolve())
+
+            job.output_path = str(
+                final_path.resolve()
+            )
+
+            job.progress = 100
+
         else:
+
             job.status = "failed"
             job.stage = "storage"
+
             job.message = (
                 "Processing reported completion, "
                 "but the output PDF could not be found."
             )
 
+            job.progress = min(
+                job.progress,
+                99,
+            )
+
     metadata["processing_result"] = result
-    job.metadata_json = safe_metadata_json(metadata)
+
+    job.metadata_json = safe_metadata_json(
+        metadata
+    )
 
     try:
+
         db.commit()
+
         db.refresh(job)
-    except Exception:
+
+    except SQLAlchemyError:
+
         db.rollback()
+
+        logger.exception(
+            "Could not save processing result for %s",
+            job_id,
+        )
+
         raise HTTPException(
             status_code=500,
             detail="Could not save the processing result.",
@@ -480,16 +953,24 @@ def download_job(
     job_id: str,
     db: Session = Depends(get_db),
 ):
-    job = get_job_or_404(job_id, db)
+    """Download completed processed PDF."""
+
+    job = get_job_or_404(
+        job_id,
+        db,
+    )
 
     if (
         job.status != "completed"
         or not job.output_path
         or not Path(job.output_path).is_file()
     ):
+
         raise HTTPException(
             status_code=404,
-            detail="Verified output PDF is not available.",
+            detail=(
+                "Verified output PDF is not available."
+            ),
         )
 
     return FileResponse(
