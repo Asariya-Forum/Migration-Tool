@@ -455,6 +455,19 @@ async def upload_files(
                 db.add(job)
                 db.flush()
 
+                logger.info(
+                    "UPLOAD job=%s file=%s size=%d bytes | "
+                    "title=%r author=%r publisher=%r category=%r status=%s",
+                    job_id,
+                    safe_filename,
+                    size,
+                    metadata.get("title", ""),
+                    metadata.get("author", ""),
+                    metadata.get("publisher", ""),
+                    metadata.get("category", ""),
+                    job.status,
+                )
+
                 created_jobs.append(
                     serialize(job)
                 )
@@ -788,6 +801,17 @@ def process_job(
         "PDF processing started. Preparing OCR and branding."
     )
 
+    logger.info(
+        "PROCESS START job=%s file=%s | "
+        "title=%r author=%r publisher=%r category=%r",
+        job_id,
+        job.filename,
+        metadata.get("title", ""),
+        metadata.get("author", ""),
+        metadata.get("publisher", ""),
+        metadata.get("category", ""),
+    )
+
     try:
 
         db.commit()
@@ -1013,6 +1037,14 @@ def process_job(
             detail="Could not save the processing result.",
         )
 
+    logger.info(
+        "PROCESS END job=%s file=%s | final_status=%s output=%s",
+        job_id,
+        job.filename,
+        job.status,
+        job.output_path or "none",
+    )
+
     return serialize(job)
 
 
@@ -1043,6 +1075,13 @@ def download_job(
                 "Verified output PDF is not available."
             ),
         )
+
+    logger.info(
+        "DOWNLOAD job=%s file=%s output=%s",
+        job_id,
+        job.filename,
+        Path(job.output_path).name,
+    )
 
     return FileResponse(
         path=job.output_path,

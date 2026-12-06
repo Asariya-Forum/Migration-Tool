@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pymupdf
 
-from app.services.metadata_extractor import _collect_pages, extract_book_metadata
+from app.services.metadata_extractor import _native_lines, extract_book_metadata
 
 
 def newest_uploaded_pdf() -> Path:
@@ -42,8 +42,9 @@ with pymupdf.open(path) as doc:
     meta = doc.metadata or {}
     print("PDF embedded metadata:", {k: meta.get(k) for k in ("title", "author", "subject")})
     print("\n=== LINES READ FROM FIRST PAGES ===")
-    for n, lines in enumerate(_collect_pages(doc), start=1):
-        print(f"\n-- page {n}: {len(lines)} lines")
+    for n in range(min(10, len(doc))):
+        lines = _native_lines(doc[n], n)
+        print(f"\n-- page {n + 1}: {len(lines)} native lines")
         for line in lines[:25]:
             print(f"   [{line.source} size={line.size:.1f} conf={line.conf:.0f}] {line.text[:90]}")
     print("\n=== RESULT ===")

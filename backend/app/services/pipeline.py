@@ -30,7 +30,7 @@ import os
 import re
 import shutil
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Callable
 from urllib.parse import unquote
@@ -41,6 +41,7 @@ import pytesseract
 from PIL import Image, ImageOps
 from pytesseract import Output
 
+from app.core.config import settings
 from app.services.metadata_extractor import extract_book_metadata
 
 
@@ -51,9 +52,7 @@ logger = logging.getLogger("asariyaforum.pdf")
 # 1. CONFIGURATION
 # ============================================================
 
-DEFAULT_TESSERACT_PATH = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+DEFAULT_TESSERACT_PATH = settings.tesseract_exe
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_TESSDATA_PATH = PROJECT_ROOT / "tessdata"
@@ -89,7 +88,9 @@ class PipelineConfig:
     insert_footer_url: bool = True
     replace_old_header_url: bool = True
 
-    tesseract_cmd: Optional[str] = DEFAULT_TESSERACT_PATH
+    tesseract_cmd: Optional[str] = field(
+        default_factory=lambda: DEFAULT_TESSERACT_PATH
+    )
 
 
 # ============================================================

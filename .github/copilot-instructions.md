@@ -70,6 +70,7 @@ python test_metadata.py "path\to\book.pdf"
 - **Watermark deadline**: Controlled by `WATERMARK_TIMEOUT_SECONDS` (default 20s in `.env.example`). A timeout sets status to `timeout` and leaves no output file.
 - **OCR languages**: Pipeline uses `eng+urd+ara`; URL-specific OCR uses `eng` only. The Urdu traineddata lives in `tessdata/urd.traineddata` (project root) and `backend/tessdata/`.
 - **Config**: All settings come from `app/core/config.py` (`Settings` via pydantic-settings). Add new env vars there before using them anywhere else.
+- **Logging**: `setup_logging()` in `app/core/logging_config.py` is called once at startup from `main.py`. Logs rotate at 10 MB, 5 backups, written to `../logs/asariyaforum.log` (configurable via `LOG_DIR` / `LOG_LEVEL` in `.env`). Console level = `LOG_LEVEL`, file level = always DEBUG. Use the `asariyaforum.*` logger hierarchy; never configure logging in individual modules.
 
 ### Frontend
 

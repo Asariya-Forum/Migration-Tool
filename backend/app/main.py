@@ -2,10 +2,14 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.core.config import settings
+from app.core.config import settings, log_path
 from app.core.database import Base, engine
+from app.core.logging_config import setup_logging
 from app.models.db_models import MigrationJobRecord
 from app.api.routes import router
+
+# Initialise file logging before anything else touches the loggers.
+setup_logging(log_path(), settings.log_level)
 
 Base.metadata.create_all(bind=engine)
 
