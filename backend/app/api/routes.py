@@ -1,4 +1,3 @@
-
 """API routes for AsariyaForum PDF Bulk Migration Utility."""
 
 import json
@@ -63,7 +62,9 @@ def parse_metadata(metadata_json: str | None) -> dict:
             return result
 
     except (json.JSONDecodeError, TypeError):
-        logger.exception("Could not parse job metadata JSON.")
+        logger.exception(
+            "Could not parse job metadata JSON."
+        )
 
     return {}
 
@@ -214,14 +215,12 @@ async def upload_files(
     """Upload multiple PDFs and inspect their metadata."""
 
     if not files:
-
         raise HTTPException(
             status_code=400,
             detail="Please select at least one PDF.",
         )
 
     root = storage_path()
-
     staging = root / "staging"
 
     staging.mkdir(
@@ -244,9 +243,7 @@ async def upload_files(
                 original_name
             )
 
-            # Validate filename.
             if not safe_filename:
-
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -254,9 +251,7 @@ async def upload_files(
                     ),
                 )
 
-            # Validate PDF extension.
             if not safe_filename.lower().endswith(".pdf"):
-
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -265,7 +260,6 @@ async def upload_files(
                     ),
                 )
 
-            # Create unique staging path.
             job_id = str(uuid.uuid4())
 
             destination = staging / f"{job_id}.pdf"
@@ -274,7 +268,6 @@ async def upload_files(
 
             size = 0
 
-            # Save uploaded file in chunks.
             try:
 
                 with destination.open("wb") as output:
@@ -308,13 +301,15 @@ async def upload_files(
                         output.write(chunk)
 
                 if size == 0:
-
                     raise HTTPException(
                         status_code=400,
                         detail=f"{safe_filename} is empty.",
                     )
 
-                # Inspect PDF and extract metadata.
+                # -----------------------------------------
+                # PDF INSPECTION AND METADATA EXTRACTION
+                # -----------------------------------------
+
                 try:
 
                     result = inspect_pdf(
@@ -338,7 +333,6 @@ async def upload_files(
                     )
 
                 if not isinstance(result, dict):
-
                     raise HTTPException(
                         status_code=422,
                         detail=(
@@ -348,7 +342,6 @@ async def upload_files(
                     )
 
                 if result.get("status") == "failed":
-
                     raise HTTPException(
                         status_code=422,
                         detail=(
@@ -357,7 +350,10 @@ async def upload_files(
                         ),
                     )
 
-                # Normalize extracted metadata.
+                # -----------------------------------------
+                # NORMALIZE FOUR METADATA FIELDS
+                # -----------------------------------------
+
                 metadata = result.get("metadata")
 
                 if not isinstance(metadata, dict):
@@ -365,10 +361,13 @@ async def upload_files(
 
                 metadata = dict(metadata)
 
-                metadata.setdefault("title", "")
-                metadata.setdefault("author", "")
-                metadata.setdefault("publisher", "")
-                metadata.setdefault("category", "")
+                for field in (
+                    "title",
+                    "author",
+                    "publisher",
+                    "category",
+                ):
+                    metadata.setdefault(field, "")
 
                 metadata.setdefault(
                     "review_required",
@@ -384,10 +383,50 @@ async def upload_files(
                     metadata.get("review_reasons"),
                     list,
                 ):
-
                     metadata["review_reasons"] = []
 
-                # Create database record.
+                # -----------------------------------------
+                # FIELD-LEVEL EXTRACTION INFORMATION
+                # -----------------------------------------
+
+                for key in (
+                    "field_status",
+                    "field_confidence",
+                    "field_sources",
+                ):
+                    if not isinstance(metadata.get(key), dict):
+                        metadata[key] = {}
+
+                for field in (
+                    "title",
+                    "author",
+                    "publisher",
+                    "category",
+                ):
+
+                    if not metadata["field_status"].get(field):
+                        metadata["field_status"][field] = (
+                            "detected"
+                            if metadata.get(field)
+                            else "needs_review"
+                        )
+
+                    if field not in metadata["field_confidence"]:
+                        metadata["field_confidence"][field] = (
+                            0.5 if metadata.get(field) else 0.0
+                        )
+
+                    if not metadata["field_sources"].get(field):
+                        metadata["field_sources"][field] = (
+                            "unknown"
+                            if metadata.get(field)
+                            else "not_found"
+                        )
+
+                # -----------------------------------------
+                # CREATE DATABASE RECORD
+                # -----------------------------------------
+
                 job = MigrationJobRecord(
                     id=job_id,
                     filename=safe_filename,
@@ -414,7 +453,6 @@ async def upload_files(
                 )
 
                 db.add(job)
-
                 db.flush()
 
                 created_jobs.append(
@@ -422,11 +460,9 @@ async def upload_files(
                 )
 
             finally:
-
                 await file.close()
 
         if not created_jobs:
-
             raise HTTPException(
                 status_code=400,
                 detail="Upload one or more valid PDF files.",
@@ -434,7 +470,6 @@ async def upload_files(
 
         db.commit()
 
-        # Refresh response records after commit.
         for job_data in created_jobs:
 
             saved_job = db.get(
@@ -511,7 +546,6 @@ def save_metadata(
     )
 
     if job.status == "processing":
-
         raise HTTPException(
             status_code=409,
             detail=(
@@ -568,6 +602,10 @@ def save_metadata(
 
     invalid_fields = []
 
+    # ---------------------------------------------
+    # VALIDATE THE FOUR REQUIRED FIELDS
+    # ---------------------------------------------
+
     for field, label in field_labels.items():
 
         value = metadata.get(field, "")
@@ -577,17 +615,66 @@ def save_metadata(
             invalid_fields.append(field)
 
             if not value.strip():
-
                 reasons.append(
                     f"{label} is missing; please enter it."
                 )
-
             else:
-
                 reasons.append(
                     f"{label} appears to contain numeric "
                     "or invalid OCR text; please correct it."
                 )
+
+    # ---------------------------------------------
+    # FIELD-LEVEL MANUAL REVIEW STATUS
+    # ---------------------------------------------
+
+    field_status = metadata.get(
+        "field_status",
+        {},
+    )
+
+    field_confidence = metadata.get(
+        "field_confidence",
+        {},
+    )
+
+    field_sources = metadata.get(
+        "field_sources",
+        {},
+    )
+
+    if not isinstance(field_status, dict):
+        field_status = {}
+
+    if not isinstance(field_confidence, dict):
+        field_confidence = {}
+
+    if not isinstance(field_sources, dict):
+        field_sources = {}
+
+    for field in field_labels:
+
+        value = metadata.get(field, "")
+
+        if is_meaningful_metadata_value(value):
+
+            field_status[field] = "manually_reviewed"
+            field_confidence[field] = 1.0
+            field_sources[field] = "manual_review"
+
+        else:
+
+            field_status[field] = "needs_review"
+            field_confidence[field] = 0.0
+            field_sources[field] = "not_confirmed"
+
+    metadata["field_status"] = field_status
+    metadata["field_confidence"] = field_confidence
+    metadata["field_sources"] = field_sources
+
+    # ---------------------------------------------
+    # FINAL REVIEW VALIDATION
+    # ---------------------------------------------
 
     metadata["review_required"] = bool(
         invalid_fields
@@ -601,7 +688,6 @@ def save_metadata(
         metadata
     )
 
-    # Reset progress when metadata is reviewed again.
     job.progress = 0
 
     if metadata["review_required"]:
@@ -625,7 +711,6 @@ def save_metadata(
     try:
 
         db.commit()
-
         db.refresh(job)
 
     except SQLAlchemyError:
@@ -664,7 +749,6 @@ def process_job(
     input_path = Path(job.input_path)
 
     if not input_path.is_file():
-
         raise HTTPException(
             status_code=404,
             detail=(
@@ -677,7 +761,6 @@ def process_job(
     )
 
     if metadata.get("review_required", True):
-
         raise HTTPException(
             status_code=409,
             detail=(
@@ -688,13 +771,15 @@ def process_job(
         )
 
     if job.status == "processing":
-
         raise HTTPException(
             status_code=409,
             detail="This PDF is already being processed.",
         )
 
-    # Initialize processing state.
+    # ---------------------------------------------
+    # INITIALIZE PROCESSING STATE
+    # ---------------------------------------------
+
     job.status = "processing"
     job.stage = "initialization"
     job.progress = 0
@@ -729,9 +814,9 @@ def process_job(
         / f"{job.id}_asariyaforum.pdf"
     )
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # REAL-TIME DATABASE PROGRESS CALLBACK
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     def update_progress(
         progress: int,
@@ -741,9 +826,6 @@ def process_job(
         """
         Called by pipeline.py after processing milestones
         and after each PDF page.
-
-        Each update is committed so another /jobs request
-        can read the latest percentage.
         """
 
         safe_progress = max(
@@ -777,9 +859,9 @@ def process_job(
                 job_id,
             )
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # PROCESS PDF
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     try:
 
@@ -796,7 +878,6 @@ def process_job(
         )
 
         if not isinstance(result, dict):
-
             raise RuntimeError(
                 "PDF pipeline returned an invalid result."
             )
@@ -821,12 +902,9 @@ def process_job(
         )
 
         try:
-
             db.commit()
             db.refresh(job)
-
         except SQLAlchemyError:
-
             db.rollback()
 
         raise HTTPException(
@@ -834,9 +912,9 @@ def process_job(
             detail=job.message,
         )
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # SAVE FINAL PROCESSING RESULT
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     logger.info(
         "PDF pipeline finished for job %s "
@@ -883,13 +961,8 @@ def process_job(
         )
 
         if result_output_path:
-
-            final_path = Path(
-                result_output_path
-            )
-
+            final_path = Path(result_output_path)
         else:
-
             final_path = output_path
 
         if final_path.is_file():
@@ -924,7 +997,6 @@ def process_job(
     try:
 
         db.commit()
-
         db.refresh(job)
 
     except SQLAlchemyError:
@@ -965,7 +1037,6 @@ def download_job(
         or not job.output_path
         or not Path(job.output_path).is_file()
     ):
-
         raise HTTPException(
             status_code=404,
             detail=(
