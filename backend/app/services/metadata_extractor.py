@@ -51,10 +51,16 @@ TITLE_MIN_OCR_CONF = 60
 # ------------------------------------------------------------
 
 AUTHOR_LABELS = [
+    # English
     ("author", False), ("translator", False), ("writer", False),
     ("written by", False), ("compiled by", False), ("by", True),
+    # Urdu compound labels (must come before single-word labels so they match first)
+    ("تالیف کردہ", False), ("تالیف و ترتیب", False), ("تصنیف و تالیف", False),
+    ("نام مصنف", False), ("مؤلف کتاب", False), ("مصنف کتاب", False),
+    # Urdu single-word labels
     ("مصنف", False), ("مولف", False), ("مؤلف", False), ("تالیف", False),
     ("تصنیف", False), ("تحریر", False), ("مرتب", False), ("مترجم", False),
+    ("قلمکار", False), ("لکھاری", False),
     ("از", True), ("بقلم", False),
 ]
 PUBLISHER_LABELS = [
@@ -73,25 +79,40 @@ TITLE_LABELS = [
 GENERIC_CATEGORY = ""
 
 CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    # Seerat listed first so it wins over Hadees on tied scores (سیرت/شمائل are exclusive).
+    # نبی removed from Hadees — it appears in every Seerat book and causes false positives.
+    ("Seerat", ("سیرت", "سیرة", "شمائل", "خصائص", "معراج", "ہجرت", "غزوہ", "غزوات",
+                "seerat", "seerah", "sirat", "نبوت", "بعثت", "meeraj")),
     ("Hadees", ("حدیث", "احادیث", "صحیح بخاری", "صحیح مسلم", "تکاثر", "takasur",
-                 "خطبات", "khutbat", "نبی", "nabi", "رسول", "rasool", "saw",
-                 "hadith", "hadees")),
-    ("Fiqh", ("احکام", "مسائل", "فتاوی", "فقہ", "طلاق", "عدت", "نکاح", "ستر", "حجاب",
+                "خطبات", "khutbat", "رسول", "rasool", "saw",
+                "hadith", "hadees", "sunnat", "سنت", "مسند", "موطا")),
+    ("Fiqh", ("احکام", "مسائل", "فتاوی", "فقہ", "طلاق", "عدت", "نکاح", "ستر",
               "وراثت", "زکوۃ", "روزہ", "نماز", "عمرہ", "قصاص", "دیت", "فوجداری",
-              "حدود", "تعزیرات", "حفاظت", "hifazat", "ahkam", "fiqh", "masail", "fatawa")),
+              "حدود", "تعزیرات", "حفاظت", "طہارت", "وضو", "غسل", "تیمم", "قربانی",
+              "hifazat", "ahkam", "fiqh", "masail", "fatawa", "taharat", "qurbani",
+              "ibadat", "ibadaat", "عبادات", "عبادت", "hajj", "حج", "zakat", "zakaat")),
     ("Aqeeda", ("عقیدہ", "عقائد", "توحید", "شرک", "بدعت", "جادو", "ایمان",
-                "شیطان", "shaitan", "aqeeda", "aqeedah", "tawheed")),
-    ("History", ("تاریخ", "خلافت", "خلفاء", "صحابہ", "سلف", "salaf", "سیرت",
-                 "غزوہ", "فتوحات", "آثار", "اثر", "اسلاف", "aslaaf", "asar",
-                 "tareekh", "history", "seerah")),
-    ("Adyan", ("فرقہ", "فرقے", "فرقۃ", "خارجی", "شیعہ", "رافضی", "قادیانی", "مرزائی",
-               "عیسائی", "عیسائیت", "ہندو", "یہود", "مستشرق", "ادیان", "مذاہب", "منکرین", "adyan")),
+                "شیطان", "جن", "تعویذ", "کرامت", "ولی", "بزرگ",
+                "shaitan", "aqeeda", "aqeedah", "tawheed", "shirk", "bidat")),
+    ("History", ("تاریخ", "خلافت", "خلفاء", "صحابہ", "سلف", "salaf",
+                 "فتوحات", "آثار", "اثر", "اسلاف", "aslaaf", "asar",
+                 "tareekh", "history", "sahaba", "khulafa", "khilafat")),
+    ("Adyan", ("فرقہ", "فرقے", "فرقۃ", "خارجی", "خوارج", "شیعہ", "رافضی", "روافض", "رافضیوں",
+               "قادیانی", "مرزائی", "عیسائی", "عیسائیت", "ہندو", "یہود", "مستشرق",
+               "ادیان", "مذاہب", "منکرین", "اخوانیت", "گمراہ", "گمراہی",
+               "adyan", "rawafid", "rafizi", "rafiziyon", "rafiziyat", "khawarij", "ikhwaniat")),
+    ("Dawat", ("دعوت", "تبلیغ", "اصلاح", "سلفی", "منہج", "صراط", "راہ",
+               "dawat", "tabligh", "islah", "salafi", "manhaj")),
+    # Niswaan before Aadab: حجاب/پردہ score higher here than in generic morals
+    ("Niswaan", ("عورت", "خواتین", "نسوان", "پردہ", "حجاب", "بے پردگی",
+                 "niswaan", "aurat", "khawateen", "parda", "pardgi", "pardghi", "bepardgi",
+                 "hijab", "bepardgi")),
     ("Aadab", ("آداب", "اخلاق", "ادب", "غیبت", "گالی", "گالم", "بدزبانی", "zubani",
                "فحاشی", "fahashi", "انسداد", "insidad", "تجاویز", "tajaweez",
                "رفاہی", "گناہ", "گناہوں", "گناہون", "gunah", "gunahon",
                "دلدل", "daldal", "حسد", "تکبر", "جھوٹ", "نصیحت", "نصیحتیں",
                "naseehat", "naseehatain", "nasiha", "gaali", "galoch",
-               "badzubani", "bad zubani", "آبرو", "aabru", "akhlaq", "adab")),
+               "بدزبان", "bad zubani", "آبرو", "aabru", "akhlaq", "adab")),
     ("Aadat", ("عادات", "عادت", "بچوں", "تربیت", "طریقے", "کامیابی", "شخصیت", "aadat")),
 ]
 
@@ -114,8 +135,9 @@ _BLURB_NOISE = re.compile(
 )
 _NAME_TOKEN = re.compile(
     r"(?<!\w)(عبد\w*|\w*الرحمن|\w*اللہ|\w*الحق|\w*الدین|محمد|احمد|علی|حسن|حسین|ابو|ام|بن|بنت|"
-    r"ندوی|مدنی|اثری|سلفی|فیضی|مباکپوری|زئی|کیلانی|رحمانی|حنیف|مولانا|مولوی|شیخ|ڈاکٹر|علامہ|مفتی|"
-    r"حافظ|قاری|پروفیسر|dr\.?|shaykh|sheikh|maulana|mufti|abu|abdul|muhammad|ahmad)(?!\w)",
+    r"ندوی|مدنی|اثری|سلفی|فیضی|مباکپوری|زئی|کیلانی|رحمانی|حنیف|عمر|عثمان|صالح|خالد|سعد|"
+    r"مولانا|مولوی|شیخ|ڈاکٹر|علامہ|مفتی|حافظ|قاری|پروفیسر|dr\.?|shaykh|sheikh|maulana|mufti|"
+    r"abu|abdul|muhammad|ahmad|usman|omar|saleh)(?!\w)",
     re.I,
 )
 _JUNK_META = re.compile(
@@ -132,13 +154,32 @@ _ROLE_EXCLUDE = re.compile(r"(ترجمہ|translat|تحقیق|تخریج|نظر �
 _PUBLISHER_KW = re.compile(
     r"(?<!\w)(مکتبہ|مکتبۃ|مکتبه|دار\s*ال\w+|بیت\s*ال\w+|پبلی\s?کیشن\w*|پبلشر\w*|\bpub\b|اکادمی|اکیڈمی|"
     r"ادارہ|تنظیم|لائبریری|مشربہ|کتب\s*خانہ|انٹرنیشنل|سوسائٹی|مجلس|نشریات|ٹرسٹ|مطبوعات|"
-    r"publications?|publishers?|maktaba\w*|darul\w*|academy|library)(?!\w)",
+    r"وزارة|وزارت|جامعة|جامعہ|جامعت|جمعیت|جمعية|مؤسسة|مؤسسہ|مؤسسه|مرکز|رابطہ|"
+    r"publications?|publishers?|maktaba\w*|darul\w*|academy|library|press|institute)(?!\w)",
     re.I,
 )
 _PUB_SUFFIX = re.compile(r"\s*(?:\bpublisher\b|\bpub\b|پبلشر)\s*$", re.I)
 _DELIM = r"[:：\-–—]"
 _ARABIC_OR_URDU_CHAR = re.compile(r"[\u0600-\u06FF]")
 _URDU_BROKEN_MOHAMMAD = re.compile(r"(?<!\w)حممد\w*(?!\w)")
+
+# InPage / legacy-font PDFs sometimes have RTL text extracted in reversed character
+# order by PyMuPDF (each line's bytes are in visual LTR order rather than logical order).
+# These tokens are common words written in reverse — they never appear naturally in Urdu.
+#   خیش  = شیخ reversed       دمحم = محمد reversed
+#   انالوم = مولانا reversed   فنصم = مصنف reversed
+#   ہعبط = طبعہ reversed       رشان = ناشر reversed
+_REVERSED_MARKER = re.compile(
+    r"(?<!\w)(خیش|انالوم|دمحم|دمحا|فنصم|ہعبط|یطفم|زافح|یراق)(?!\w)",
+    re.I,
+)
+
+
+def _maybe_reverse(raw: str) -> str:
+    """Reverse character order when InPage-style reversed RTL text is detected."""
+    if _REVERSED_MARKER.search(_m(raw)):
+        return raw[::-1]
+    return raw
 
 
 @dataclass
@@ -259,7 +300,10 @@ def _native_lines(page: pymupdf.Page, page_no: int) -> list[Line]:
             continue
         for ln in block.get("lines", []):
             spans = ln.get("spans", [])
-            text = _clean("".join(s.get("text", "") for s in spans))
+            raw = "".join(s.get("text", "") for s in spans)
+            # Correct InPage-style reversed RTL character order before cleaning.
+            raw = _maybe_reverse(raw)
+            text = _clean(raw)
             if text and not _is_brand(text):
                 size = max(float(s.get("size", 0)) for s in spans)
                 lines.append(Line(text, size, page_no, "native"))
@@ -309,15 +353,31 @@ def _find_label(
     labels: list[tuple[str, bool]],
     max_len: int = 100,
 ) -> tuple[str, Line] | None:
-    """Find 'Label: value' (or Label on one line, value on the next)."""
+    """Find 'Label: value' (or Label on one line, value on the next).
+
+    Two passes per line:
+    1. re.match — label at start (delimiter optional for Urdu labels).
+    2. re.search — label mid-line, but only when a delimiter follows (guards
+       against matching stray occurrences of label words inside sentences).
+    """
     for idx, line in enumerate(flat):
         display = _clean(line.text)
         matched = _m(display)
 
         for label, needs_delim in labels:
             lab = re.escape(_m(label))
-            delim = rf"\s*{_DELIM}\s*" if needs_delim else rf"\s*{_DELIM}?\s*"
+            delim_opt = rf"\s*{_DELIM}?\s*"
+            delim_req = rf"\s*{_DELIM}\s*"
+            delim = delim_req if needs_delim else delim_opt
+
+            # Pass 1: label at start of line (original behaviour)
             hit = re.match(rf"^(?:\S{{1,2}}\s+)?\W*?{lab}(?!\w){delim}", matched)
+
+            # Pass 2: label mid-line — always require a delimiter here to
+            # avoid false positives such as "کتاب کی تالیف بہت عمدہ ہے"
+            if not hit:
+                hit = re.search(rf"(?:(?<=\s)|^){lab}(?!\w){delim_req}", matched)
+
             if not hit:
                 continue
 
@@ -335,7 +395,12 @@ def _is_label_line(text: str) -> bool:
     matched = _m(text)
     for labels in (AUTHOR_LABELS, PUBLISHER_LABELS, CATEGORY_LABELS, TITLE_LABELS):
         for label, _ in labels:
-            if re.match(rf"^\W*?{re.escape(_m(label))}(?!\w)\s*{_DELIM}", matched):
+            lab = re.escape(_m(label))
+            # Start-of-line with delimiter (original check)
+            if re.match(rf"^\W*?{lab}(?!\w)\s*{_DELIM}", matched):
+                return True
+            # Mid-line with delimiter (mirrors the new _find_label pass 2)
+            if re.search(rf"(?:(?<=\s)|^){lab}(?!\w)\s*{_DELIM}", matched):
                 return True
     return False
 
@@ -393,9 +458,11 @@ def _guess_author(flat: list[Line], title: str) -> str:
     for line in flat:
         if line.page >= MAX_SCAN_PAGES:
             break
-        text = _clean(line.text)
+        # Strip blessing suffixes before word-count check so names like
+        # "مولانا X رحمہ اللہ تعالی" are not rejected for being too long.
+        text = _strip_blessing(_clean(line.text))
         words = text.split()
-        if not (2 <= len(words) <= 6) or len(text) > 55:
+        if not (2 <= len(words) <= 7) or len(text) > 65:
             continue
         if title_m and _m(text) in title_m:
             continue
@@ -424,9 +491,9 @@ def _fallback_nearby_author(flat: list[Line], title: str) -> str:
     for line in flat:
         if line.page >= MAX_SCAN_PAGES:
             break
-        text = _clean(line.text)
+        text = _strip_blessing(_clean(line.text))
         words = text.split()
-        if not (2 <= len(words) <= 4) or len(text) > 38:
+        if not (2 <= len(words) <= 5) or len(text) > 45:
             continue
         matched = _m(text)
         if (
@@ -479,7 +546,12 @@ def _fallback_nearby_publisher(flat: list[Line], title: str, author: str) -> str
             continue
         if _is_blurb_line(text) or _is_label_line(text) or _has_obvious_ocr_garbage(text):
             continue
-        if re.search(r"(مکتبہ|دار|ادارہ|اکادمی|اکیڈمی|لائبریری|پریس|مطبوعات|لاہور|کراچی|ملتان|دہلی|پشاور|اسلام\s*آباد)", matched):
+        if re.search(
+            r"(مکتبہ|دار|ادارہ|اکادمی|اکیڈمی|لائبریری|پریس|مطبوعات|وزارة|وزارت|جامعہ|جامعة|"
+            r"مؤسسة|مؤسسہ|مرکز|رابطہ|جمعیت|"
+            r"لاہور|کراچی|ملتان|دہلی|پشاور|اسلام\s*آباد|ریاض|مدینہ|مکہ|جدہ|دمشق|قاہرہ)",
+            matched,
+        ):
             value = _valid(_clean_publisher_suffix(text))
             if value:
                 return value
@@ -516,6 +588,11 @@ def _pick_publisher(flat: list[Line], title: str, author: str = "") -> tuple[str
     return "", "not_found", 0.0, "needs_review"
 
 
+def _kw_in(kw_norm: str, text_norm: str) -> bool:
+    """Word-boundary–aware keyword match for Arabic/Urdu text."""
+    return bool(re.search(rf"(?<!\w){re.escape(kw_norm)}(?!\w)", text_norm))
+
+
 def _infer_category(title: str, text: str) -> str:
     """Match category primarily from title words first, then from pages 1-10 text."""
     title_norm = re.sub(r"[-_]+", " ", _m(title))
@@ -526,7 +603,7 @@ def _infer_category(title: str, text: str) -> str:
         t_score = 0
         for kw in keywords:
             kw_norm = re.sub(r"[-_]+", " ", _m(kw))
-            if kw_norm and kw_norm in title_norm:
+            if kw_norm and _kw_in(kw_norm, title_norm):
                 t_score += 3
         if t_score >= 3:
             title_matches[category] = t_score
@@ -539,9 +616,9 @@ def _infer_category(title: str, text: str) -> str:
         score = 0
         for kw in keywords:
             kw_norm = re.sub(r"[-_]+", " ", _m(kw))
-            if kw_norm and kw_norm in title_norm:
+            if kw_norm and _kw_in(kw_norm, title_norm):
                 score += 3
-            if kw_norm and kw_norm in body_norm:
+            if kw_norm and _kw_in(kw_norm, body_norm):
                 score += 1
         scores[category] = score
 
