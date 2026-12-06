@@ -27,9 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pymupdf
-import pytesseract
 from PIL import Image
-from pytesseract import Output
 
 logger = logging.getLogger("asariyaforum.metadata")
 
@@ -42,8 +40,13 @@ SKIP_PAGES = {1}        # page 2 = KitaboSunnat notice page (the pipeline replac
 # OCR order (page indexes 0..9 = pages 1..10): copyright, title, cover, then pages 4..10
 OCR_ORDER = (3, 2, 0, 4, 5, 6, 7, 8, 9)
 OCR_ZOOM = 2.5
-OCR_MIN_WORD_CONF = 25
+EASYOCR_MIN_CONF = 0.15
 TITLE_MIN_OCR_CONF = 60
+AUTHOR_MIN_OCR_CONF = 65  # high confidence for author names (stored as percent: 0-100)
+PUBLISHER_MIN_OCR_CONF = 60  # medium-high confidence for publisher names (stored as percent: 0-100)
+DIRECT_AUTHOR_MIN_CONF = 70  # slightly lower threshold for direct names (no prefix, stored as percent)
+
+_EASYOCR_READER_CACHE: dict[tuple[str, ...], Any] = {}
 
 
 # ------------------------------------------------------------
@@ -51,18 +54,19 @@ TITLE_MIN_OCR_CONF = 60
 # ------------------------------------------------------------
 
 AUTHOR_LABELS = [
-    # English
+    # English labels
     ("author", False), ("translator", False), ("writer", False),
-    ("written by", False), ("compiled by", False), ("by", True),
-    # Urdu compound labels (must come before single-word labels so they match first)
+    ("written by", False), ("compiled by", False), ("translated by", False),
+    ("edited by", False), ("by", True),
+    # Urdu compound labels (must come before single-word labels)
     ("تالیف کردہ", False), ("تالیف و ترتیب", False), ("تصنیف و تالیف", False),
     ("نام مصنف", False), ("مؤلف کتاب", False), ("مصنف کتاب", False),
     # Urdu single-word labels
     ("مصنف", False), ("مولف", False), ("مؤلف", False), ("تالیف", False),
     ("تصنیف", False), ("تحریر", False), ("مرتب", False), ("مترجم", False),
-    ("قلمکار", False), ("لکھاری", False),
-    ("از", True), ("بقلم", False),
+    ("قلمکار", False), ("لکھاری", False), ("از", True), ("بقلم", False),
 ]
+
 PUBLISHER_LABELS = [
     ("publisher", False), ("published by", False), ("ناشر", False),
     ("شائع کردہ", False), ("زیر اہتمام", False), ("اشاعت", True),
@@ -84,16 +88,17 @@ CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("Seerat", ("سیرت", "سیرة", "شمائل", "خصائص", "معراج", "ہجرت", "غزوہ", "غزوات",
                 "seerat", "seerah", "sirat", "نبوت", "بعثت", "meeraj")),
     ("Hadees", ("حدیث", "احادیث", "صحیح بخاری", "صحیح مسلم", "تکاثر", "takasur",
-                "خطبات", "khutbat", "رسول", "rasool", "saw",
-                "hadith", "hadees", "sunnat", "سنت", "مسند", "موطا")),
+                "خطبات", "khutbat", "رسول", "rasool", "saw", "اعمال", "عمل",
+                "hadith", "hadees", "sunnat", "سنت", "مسند", "موطا", "جاری", "ثواب")),
     ("Fiqh", ("احکام", "مسائل", "فتاوی", "فقہ", "طلاق", "عدت", "نکاح", "ستر",
               "وراثت", "زکوۃ", "روزہ", "نماز", "عمرہ", "قصاص", "دیت", "فوجداری",
               "حدود", "تعزیرات", "حفاظت", "طہارت", "وضو", "غسل", "تیمم", "قربانی",
               "hifazat", "ahkam", "fiqh", "masail", "fatawa", "taharat", "qurbani",
               "ibadat", "ibadaat", "عبادات", "عبادت", "hajj", "حج", "zakat", "zakaat")),
-    ("Aqeeda", ("عقیدہ", "عقائد", "توحید", "شرک", "بدعت", "جادو", "ایمان",
-                "شیطان", "جن", "تعویذ", "کرامت", "ولی", "بزرگ",
-                "shaitan", "aqeeda", "aqeedah", "tawheed", "shirk", "bidat")),
+    ("Aqeeda", ("عقیدہ", "عقائد", "توحید", "شرک", "بدعت", "جادو", "ایمان", "الممات",
+                "شیطان", "جن", "تعویذ", "کرامت", "ولی", "بزرگ", "برزخ", "حساب", "نزع",
+                "ملک", "قبر", "جہنم", "جنت", "صراط", "میزان", "دوزخ",
+                "shaitan", "aqeeda", "aqeedah", "tawheed", "shirk", "bidat", "aakhirah")),
     ("History", ("تاریخ", "خلافت", "خلفاء", "صحابہ", "سلف", "salaf",
                  "فتوحات", "آثار", "اثر", "اسلاف", "aslaaf", "asar",
                  "tareekh", "history", "sahaba", "khulafa", "khilafat")),
@@ -133,13 +138,6 @@ _BLURB_NOISE = re.compile(
     r"(دلائل\s*سے\s*مزین|مشتمل|مرتب\s*کردہ|نظر\s*ثانی\s*شدہ|بمعہ|مع\s*حاشیہ|ماہنامہ|ادارے)",
     re.I,
 )
-_NAME_TOKEN = re.compile(
-    r"(?<!\w)(عبد\w*|\w*الرحمن|\w*اللہ|\w*الحق|\w*الدین|محمد|احمد|علی|حسن|حسین|ابو|ام|بن|بنت|"
-    r"ندوی|مدنی|اثری|سلفی|فیضی|مباکپوری|زئی|کیلانی|رحمانی|حنیف|عمر|عثمان|صالح|خالد|سعد|"
-    r"مولانا|مولوی|شیخ|ڈاکٹر|علامہ|مفتی|حافظ|قاری|پروفیسر|dr\.?|shaykh|sheikh|maulana|mufti|"
-    r"abu|abdul|muhammad|ahmad|usman|omar|saleh)(?!\w)",
-    re.I,
-)
 _JUNK_META = re.compile(
     r"(microsoft|adobe|acrobat|indesign|inpage|libreoffice|openoffice|photoshop|"
     r"camscanner|scanner|scanned|\.(?:docx?|pdf|indd|pmd|psd)\b|"
@@ -151,6 +149,8 @@ _HONORIFIC = re.compile(
     re.I,
 )
 _ROLE_EXCLUDE = re.compile(r"(ترجمہ|translat|تحقیق|تخریج|نظر ثانی|تقدیم|پیش لفظ|مقدمہ|نام\s*کتاب)", re.I)
+# Proper publisher institution keywords — used in both publisher detection AND
+# to block these words from appearing in author results.
 _PUBLISHER_KW = re.compile(
     r"(?<!\w)(مکتبہ|مکتبۃ|مکتبه|دار\s*ال\w+|بیت\s*ال\w+|پبلی\s?کیشن\w*|پبلشر\w*|\bpub\b|اکادمی|اکیڈمی|"
     r"ادارہ|تنظیم|لائبریری|مشربہ|کتب\s*خانہ|انٹرنیشنل|سوسائٹی|مجلس|نشریات|ٹرسٹ|مطبوعات|"
@@ -158,6 +158,13 @@ _PUBLISHER_KW = re.compile(
     r"publications?|publishers?|maktaba\w*|darul\w*|academy|library|press|institute)(?!\w)",
     re.I,
 )
+# Institutional adjective prefixes (اسلامک, اسلامی) that signal a non-author line
+# when used as an author candidate check, but are NOT strong enough on their own
+# to identify a publisher name (they always precede a proper noun like بک کمپنی).
+_INST_ADJECTIVE = re.compile(r"(?<!\w)(اسلامک|اسلامی)(?!\w)", re.I)
+# Urdu/Arabic TOC bullet marker ٭ (U+066D Arabic Five Pointed Star) that starts
+# table-of-contents entries — these lines must never be mistaken for author names.
+_TOC_BULLET = re.compile(r"^[\u066D\u2022\u25AA\u25E6*]+", re.U)
 _PUB_SUFFIX = re.compile(r"\s*(?:\bpublisher\b|\bpub\b|پبلشر)\s*$", re.I)
 _DELIM = r"[:：\-–—]"
 _ARABIC_OR_URDU_CHAR = re.compile(r"[\u0600-\u06FF]")
@@ -215,9 +222,21 @@ def _has_obvious_ocr_garbage(text: str) -> bool:
     if _URDU_BROKEN_MOHAMMAD.search(cleaned):
         return True
     if _ARABIC_OR_URDU_CHAR.search(cleaned):
-        if re.search(r"(?<![A-Za-z])[A-Za-z]{1,2}(?![A-Za-z])", cleaned):
+        # Isolated 1–3 Latin chars (but NOT "Dr" / "al" / "Dr." style honorifics)
+        # mixed into Arabic/Urdu text = OCR noise. 3-char words like "Tol", "orl",
+        # "Jig" are common OCR artifacts on bidi/scanned pages.
+        if re.search(r"(?<![A-Za-z])[A-Za-z]{1,3}(?![A-Za-z])", cleaned):
+            # Allow known honorific abbreviations
+            if not re.match(r"^(Dr|Al|al)[\s.]", cleaned, re.I):
+                return True
+        # 3+ UPPERCASE Latin chars at the start + separator + Arabic/Urdu =
+        # reversed URL/email fragment (e.g. "EAR-ابداع" from a reversed .com URL)
+        if re.match(r"^[A-Z]{3,}[-:\s]", cleaned):
             return True
         if re.search(r"(?:\s|^)[\u0600-\u06FF]\s+[\u0600-\u06FF]$", cleaned):
+            return True
+        # Unicode bidirectional control characters in OCR output = broken text
+        if re.search(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069]", cleaned):
             return True
     else:
         words = [re.sub(r"[^A-Za-z]", "", w) for w in cleaned.split()]
@@ -242,6 +261,10 @@ def _valid(value: str, check_junk: bool = False) -> str:
 
 def _clean_publisher_suffix(name: str) -> str:
     """Remove trailing 'pub' / 'publisher' / 'پبلشر' and clean noisy publisher lines."""
+    # Split on 2+ spaces BEFORE cleaning: OCR column gaps produce extra spaces that
+    # separate the publisher name from unrelated text on the same visual line.
+    # e.g. "دارالسلام  شود مور پکیٔ لف را" → "دارالسلام"
+    name = re.split(r"\s{2,}", (name or ""))[0].strip()
     cleaned = _clean(name)
     if not cleaned or _is_blurb_line(cleaned):
         return ""
@@ -263,6 +286,10 @@ def _clean_publisher_suffix(name: str) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" :؛،|.-_–—&")
     if len(cleaned) < 3 or sum(ch.isalpha() for ch in cleaned) < 3:
         return ""
+    # Hard word-count cap: publisher names are ≤ 6 words; trims any remaining OCR tail.
+    words = cleaned.split()
+    if len(words) > 6:
+        cleaned = " ".join(words[:6])
     return cleaned
 
 
@@ -302,45 +329,249 @@ def _native_lines(page: pymupdf.Page, page_no: int) -> list[Line]:
             spans = ln.get("spans", [])
             raw = "".join(s.get("text", "") for s in spans)
             # Correct InPage-style reversed RTL character order before cleaning.
-            raw = _maybe_reverse(raw)
-            text = _clean(raw)
+            corrected = _maybe_reverse(raw)
+            if corrected != raw:
+                logger.debug(
+                    "NATIVE pg%d | reversed text corrected: %r → %r",
+                    page_no + 1,
+                    raw[:50],
+                    corrected[:50],
+                )
+            text = _clean(corrected)
             if text and not _is_brand(text):
                 size = max(float(s.get("size", 0)) for s in spans)
                 lines.append(Line(text, size, page_no, "native"))
     return lines
 
 
-def _ocr_lines(page: pymupdf.Page, page_no: int, lang: str) -> list[Line]:
+def _mask_blue_watermark(image: Image.Image) -> Image.Image:
+    """Replace blue-dominant pixels (KitaboSunnat.com watermark baked into scans) with white.
+
+    The URL watermark is printed in solid blue ink (R<130, G<165, B>140).
+    Removing it before OCR exposes the Urdu author/title text underneath.
+    PIL-only — no numpy dependency required.
+    """
+    from PIL import ImageChops  # already a project dependency
+
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    r, g, b = image.split()
+    # Build per-channel masks: 255 where condition is met, 0 elsewhere (L-mode).
+    # Use ImageChops.multiply for the intersection — multiply(a, b) = (a*b)//255
+    # which gives 255 only when BOTH a=255 AND b=255 (logical AND for binary images).
+    r_low  = r.point(lambda x: 255 if x < 130 else 0)   # R is low (not warm)
+    g_low  = g.point(lambda x: 255 if x < 165 else 0)   # G is not elevated
+    b_high = b.point(lambda x: 255 if x > 140 else 0)   # B is high
+    blue_mask = ImageChops.multiply(r_low, ImageChops.multiply(g_low, b_high))
+    # Where blue_mask = 255, replace with white; where 0, keep original pixel.
+    white = Image.new("RGB", image.size, (255, 255, 255))
+    return Image.composite(white, image, blue_mask)
+
+
+def _easyocr_langs_from_tesseract(lang: str) -> list[str]:
+    """Map Tesseract-style language codes to EasyOCR codes."""
+    mapping = {
+        "urd": "ur",
+        "ara": "ar",
+        "eng": "en",
+        "ur": "ur",
+        "ar": "ar",
+        "en": "en",
+    }
+
+    requested = [
+        mapping.get(code.strip().lower())
+        for code in (lang or "urd+eng").split("+")
+        if code.strip()
+    ]
+
+    resolved: list[str] = []
+
+    for code in requested:
+        if code and code not in resolved:
+            resolved.append(code)
+
+    if "en" not in resolved:
+        resolved.append("en")
+
+    if "ur" not in resolved:
+        resolved.insert(0, "ur")
+
+    return resolved
+
+
+def _get_easyocr_reader(lang: str):
+    """Lazily initialize and cache EasyOCR readers by language tuple."""
+    langs = tuple(_easyocr_langs_from_tesseract(lang))
+
+    reader = _EASYOCR_READER_CACHE.get(langs)
+
+    if reader is not None:
+        return reader
+
+    import easyocr
+
+    logger.info(
+        "Initializing EasyOCR reader for metadata extraction with languages=%s",
+        "+".join(langs),
+    )
+
+    reader = easyocr.Reader(list(langs), gpu=False, verbose=False)
+    _EASYOCR_READER_CACHE[langs] = reader
+
+    return reader
+
+
+def _easyocr_lines_from_image(
+    image: Image.Image,
+    page_no: int,
+    lang: str,
+    *,
+    size_floor: float = 0.0,
+) -> list[Line]:
+    """Extract line-like OCR output from an image using EasyOCR."""
+    import numpy as np
+
+    reader = _get_easyocr_reader(lang)
+
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+
+    result = reader.readtext(
+        np.array(image),
+        detail=1,
+        paragraph=False,
+    )
+
+    lines: list[Line] = []
+
+    for item in result:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+
+        bbox, raw_text, conf = item
+
+        try:
+            confidence = float(conf)
+        except (TypeError, ValueError):
+            continue
+
+        if confidence < EASYOCR_MIN_CONF:
+            continue
+
+        text = _clean(str(raw_text or ""))
+
+        if not text or _is_brand(text):
+            continue
+
+        bbox_points = [
+            point for point in (bbox or [])
+            if isinstance(point, (list, tuple)) and len(point) >= 2
+        ]
+
+        if len(bbox_points) >= 2:
+            ys = [float(point[1]) for point in bbox_points]
+            height = max(ys) - min(ys)
+        else:
+            height = 0.0
+
+        size = max(float(size_floor), float(height))
+
+        lines.append(
+            Line(
+                text=text,
+                size=size if size > 0 else 12.0,
+                page=page_no,
+                source="ocr",
+                conf=round(confidence * 100.0, 2),
+            )
+        )
+
+    return lines
+
+
+def _ocr_cover_author_strip(
+    page: pymupdf.Page,
+    page_no: int,
+    lang: str,
+) -> list[Line]:
+    """OCR a cropped horizontal strip of the cover to find the author name.
+
+    On KitaboSunnat.com books the cover layout is consistent:
+      0–20%  : title banner (large coloured block)
+      20–45% : author name (the text we want)
+      45–55% : URL watermark (filtered anyway)
+      55–100%: decorative circles / publisher
+
+    By cropping just the author band, we avoid confusion from the decorative
+    image elements that break PSM 3/4 page segmentation on the full cover.
+    After cropping, OCR with PSM 6 (assume a uniform block of text) which
+    works best when there is a single short text in the region.
+    """
+    zoom = max(OCR_ZOOM, 3.0)   # higher zoom for a small crop
+    pix = page.get_pixmap(
+        matrix=pymupdf.Matrix(zoom, zoom),
+        colorspace=pymupdf.csRGB,
+        alpha=False,
+    )
+    image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    image = _mask_blue_watermark(image)
+
+    # Crop: rows 18% – 44% of total height; full width
+    h = image.height
+    top    = int(h * 0.18)
+    bottom = int(h * 0.44)
+    strip = image.crop((0, top, image.width, bottom))
+    logger.debug(
+        "OCR pg%d | cover author strip crop top=%d bottom=%d (h=%d)",
+        page_no + 1, top, bottom, h,
+    )
+
+    lines = _easyocr_lines_from_image(
+        strip,
+        page_no,
+        lang,
+        size_floor=24.0,
+    )
+
+    logger.debug(
+        "EasyOCR pg%d | cover strip → %d lines: %s",
+        page_no + 1,
+        len(lines),
+        [ln.text[:40] for ln in lines],
+    )
+    return lines
+
+
+def _ocr_lines(
+    page: pymupdf.Page,
+    page_no: int,
+    lang: str,
+    *,
+    psm: int = 3,
+    remove_blue: bool = False,
+) -> list[Line]:
     pix = page.get_pixmap(
         matrix=pymupdf.Matrix(OCR_ZOOM, OCR_ZOOM),
         colorspace=pymupdf.csRGB,
         alpha=False,
     )
     image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    data = pytesseract.image_to_data(
-        image, lang=lang, config="--oem 3 --psm 3",
-        output_type=Output.DICT, timeout=60,
+    if remove_blue:
+        image = _mask_blue_watermark(image)
+        logger.debug("OCR pg%d | blue watermark mask applied", page_no + 1)
+    lines = _easyocr_lines_from_image(
+        image,
+        page_no,
+        lang,
     )
 
-    grouped: dict[tuple[int, int, int], list[tuple[str, int, float]]] = {}
-    for i, raw in enumerate(data["text"]):
-        word = (raw or "").strip()
-        try:
-            conf = float(data["conf"][i])
-        except (TypeError, ValueError):
-            conf = -1.0
-        if not word or conf < OCR_MIN_WORD_CONF:
-            continue
-        key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
-        grouped.setdefault(key, []).append((word, int(data["height"][i]), conf))
+    logger.debug(
+        "EasyOCR pg%d | extracted %d lines",
+        page_no + 1,
+        len(lines),
+    )
 
-    lines: list[Line] = []
-    for words in grouped.values():
-        text = _clean(" ".join(w for w, _, _ in words))
-        if text and not _is_brand(text):
-            size = float(statistics.median(h for _, h, _ in words))
-            avg_conf = float(statistics.mean(c for _, _, c in words))
-            lines.append(Line(text, size, page_no, "ocr", avg_conf))
     return lines
 
 
@@ -452,65 +683,6 @@ def _title_from_layout(pages: list[list[Line]]) -> tuple[str, str] | None:
     return None
 
 
-def _guess_author(flat: list[Line], title: str) -> str:
-    """Clean name-like line (honorific or strong name token) across pages 1-10."""
-    title_m = _m(title)
-    for line in flat:
-        if line.page >= MAX_SCAN_PAGES:
-            break
-        # Strip blessing suffixes before word-count check so names like
-        # "مولانا X رحمہ اللہ تعالی" are not rejected for being too long.
-        text = _strip_blessing(_clean(line.text))
-        words = text.split()
-        if not (2 <= len(words) <= 7) or len(text) > 65:
-            continue
-        if title_m and _m(text) in title_m:
-            continue
-        matched = _m(text)
-        if (
-            _ROLE_EXCLUDE.search(matched)
-            or _PUBLISHER_KW.search(matched)
-            or _is_blurb_line(text)
-            or _is_label_line(text)
-            or _has_obvious_ocr_garbage(text)
-            or any(ch.isdigit() for ch in text)
-        ):
-            continue
-        if line.source == "ocr" and line.conf < 40:
-            continue
-        if _HONORIFIC.search(matched) or _NAME_TOKEN.search(matched):
-            value = _valid(text)
-            if value:
-                return value
-    return ""
-
-
-def _fallback_nearby_author(flat: list[Line], title: str) -> str:
-    """Nearest clean name-like line in pages 1-10 when exact author is not found."""
-    title_words = {w for w in _m(title).split() if len(w) > 2}
-    for line in flat:
-        if line.page >= MAX_SCAN_PAGES:
-            break
-        text = _strip_blessing(_clean(line.text))
-        words = text.split()
-        if not (2 <= len(words) <= 5) or len(text) > 45:
-            continue
-        matched = _m(text)
-        if (
-            _PUBLISHER_KW.search(matched)
-            or _is_blurb_line(text)
-            or _is_label_line(text)
-            or _has_obvious_ocr_garbage(text)
-            or any(ch.isdigit() for ch in text)
-        ):
-            continue
-        if any(tw in matched for tw in title_words):
-            continue
-        if sum(ch.isalpha() for ch in text) >= 5:
-            value = _valid(text)
-            if value:
-                return value
-    return ""
 
 
 def _guess_publisher(flat: list[Line], title: str) -> str:
@@ -524,7 +696,15 @@ def _guess_publisher(flat: list[Line], title: str) -> str:
             continue
         if line.source == "ocr" and line.conf < 40:
             continue
+        # Bookseller-list lines always contain phone numbers/digits; skip them
+        # entirely so they don't contribute garbled publisher fragments.
+        if any(ch.isdigit() for ch in text):
+            continue
         if _PUBLISHER_KW.search(_m(text)) and not _is_label_line(text):
+            # Reject all-Latin single-word hits like bare "LIBRARY" or "PRESS" —
+            # these are OCR fragments from bookseller ads, not the publisher name.
+            if not _ARABIC_OR_URDU_CHAR.search(text) and len(text.split()) <= 2:
+                continue
             value = _valid(_clean_publisher_suffix(text))
             if value:
                 return value
@@ -547,9 +727,9 @@ def _fallback_nearby_publisher(flat: list[Line], title: str, author: str) -> str
         if _is_blurb_line(text) or _is_label_line(text) or _has_obvious_ocr_garbage(text):
             continue
         if re.search(
-            r"(مکتبہ|دار|ادارہ|اکادمی|اکیڈمی|لائبریری|پریس|مطبوعات|وزارة|وزارت|جامعہ|جامعة|"
-            r"مؤسسة|مؤسسہ|مرکز|رابطہ|جمعیت|"
-            r"لاہور|کراچی|ملتان|دہلی|پشاور|اسلام\s*آباد|ریاض|مدینہ|مکہ|جدہ|دمشق|قاہرہ)",
+            r"(?<!\w)(مکتبہ|مکتبۃ|دار\s*ال\w*|بیت\s*ال\w*|ادارہ|اکادمی|اکیڈمی|لائبریری|پریس|مطبوعات|"
+            r"وزارة|وزارت|جامعہ|جامعة|مؤسسة|مؤسسہ|مرکز|رابطہ|جمعیت|"
+            r"لاہور|کراچی|ملتان|دہلی|پشاور|اسلام\s*آباد|ریاض|مدینہ|مکہ|جدہ|دمشق|قاہرہ)(?!\w)",
             matched,
         ):
             value = _valid(_clean_publisher_suffix(text))
@@ -681,6 +861,147 @@ def _looks_like_title(value: str) -> bool:
     return len(value) > 40 or len(value.split()) > 4
 
 
+def _extract_author_from_honorific(flat: list[Line]) -> tuple[str, str, float] | None:
+    """
+    Extract author by looking for honorific titles (Sheikh, Maulana, Dr., حافظ) followed by a name.
+    Returns (author_name, source, confidence) or None.
+    
+    This is effective when PDFs don't have explicit "مصنف:" labels but do have author
+    names preceded by honorifics on the cover or title page.
+    """
+    # Scan pages 1-6 (cover + early pages) with high OCR confidence lines
+    high_conf_lines = [
+        ln for ln in flat 
+        if ln.page < 6 and ln.source == "ocr" and ln.conf >= AUTHOR_MIN_OCR_CONF
+    ]
+    
+    for line in high_conf_lines:
+        display = _clean(line.text)
+        matched = _m(display)
+        
+        # Look for honorific patterns (Sheikh, Maulana, Dr., etc.)
+        # Capture text after the honorific as the author name
+        honorific_match = _HONORIFIC.search(matched)
+        if honorific_match:
+            # Extract text after honorific
+            after_honorific = display[honorific_match.end():].strip()
+            if not after_honorific or len(after_honorific) > 60:
+                continue
+            
+            # Clean up du'a phrases and validate
+            author_candidate = _tidy_author(after_honorific)
+            if author_candidate and not _PUBLISHER_KW.search(_m(author_candidate)):
+                logger.debug(
+                    "AUTHOR | found via honorific on pg%d conf=%.0f | %r",
+                    line.page + 1, line.conf * 100, author_candidate
+                )
+                # Higher confidence if OCR confidence is very high (>80%)
+                conf = 0.80 if line.conf >= 0.80 else 0.72
+                return author_candidate, "honorific_prefix_ocr", conf
+    
+    return None
+
+
+def _extract_author_direct_name(flat: list[Line]) -> tuple[str, str, float] | None:
+    """
+    Extract author by looking for high-confidence single-name lines on the cover.
+    Some PDFs have author names WITHOUT honorifics (just 'Abdul Razaq' or 'عبد الرزاق').
+    
+    This fallback catches names with OCR confidence >= 0.70 that:
+    - Appear on pages 1-6 (cover area)
+    - Are 2-5 words (typical name length)
+    - Are NOT publisher keywords
+    - Are NOT du'a phrases or labels
+    - Have 2+ Arabic or Urdu characters
+    """
+    cover_lines = [
+        ln for ln in flat 
+        if ln.page < 6 and ln.source == "ocr" and DIRECT_AUTHOR_MIN_CONF <= ln.conf <= 100
+        and 2 <= len(ln.text.split()) <= 5
+    ]
+    
+    logger.debug(
+        "AUTHOR direct_name | scanning %d cover OCR lines (conf >= %.2f, 2-5 words)",
+        len(cover_lines), DIRECT_AUTHOR_MIN_CONF
+    )
+    
+    for line in cover_lines:
+        display = _clean(line.text)
+        matched = _m(display)
+        
+        # Skip labels, publishers, and other noise
+        if _is_label_line(display) or _PUBLISHER_KW.search(matched):
+            logger.debug("AUTHOR direct_name | skip (label/publisher): %r", display)
+            continue
+        if _ROLE_EXCLUDE.search(matched):
+            logger.debug("AUTHOR direct_name | skip (role): %r", display)
+            continue
+        if _has_obvious_ocr_garbage(display):
+            logger.debug("AUTHOR direct_name | skip (garbage): %r", display)
+            continue
+        
+        # Must have at least 2 Urdu/Arabic characters (excludes pure Latin)
+        urdu_count = sum(1 for ch in display if '\u0600' <= ch <= '\u06FF')
+        if urdu_count < 2:
+            logger.debug("AUTHOR direct_name | skip (urdu_count=%d): %r", urdu_count, display)
+            continue
+        
+        author_candidate = _tidy_author(display)
+        if author_candidate and len(author_candidate) > 2:
+            logger.debug(
+                "AUTHOR | found via direct name on pg%d conf=%.1f | %r → %r",
+                line.page + 1, line.conf, display, author_candidate
+            )
+            # Medium confidence for direct name without honorific
+            conf = 0.75 if line.conf >= 0.80 else 0.70
+            return author_candidate, "direct_name_ocr", conf
+        else:
+            logger.debug("AUTHOR direct_name | fail tidy: %r → %r", display, author_candidate)
+    
+    return None
+
+
+def _extract_publisher_from_keywords(flat: list[Line], title: str, author: str) -> tuple[str, str, float] | None:
+    """
+    Extract publisher by looking for publisher-house keywords (مکتبہ, دار, پریس) in prominent lines.
+    Returns (publisher_name, source, confidence) or None.
+    """
+    title_m = _m(title)
+    author_m = _m(author)
+    
+    # Scan pages 1-7 for publisher keywords with medium-high OCR confidence
+    candidate_lines = [
+        ln for ln in flat 
+        if ln.page < 7 and ln.conf >= PUBLISHER_MIN_OCR_CONF and 3 < len(ln.text) < 70
+    ]
+    
+    for line in candidate_lines:
+        display = _clean(line.text)
+        matched = _m(display)
+        
+        # Skip if this line is the title or author
+        if title_m and matched in title_m:
+            continue
+        if author_m and matched in author_m:
+            continue
+        if _is_label_line(display) or _ROLE_EXCLUDE.search(matched):
+            continue
+        
+        # Check for publisher keywords
+        if _PUBLISHER_KW.search(matched):
+            pub_candidate = _clean_publisher_suffix(_valid(display))
+            if pub_candidate and len(pub_candidate) > 2:
+                logger.debug(
+                    "PUBLISHER | found via keyword on pg%d conf=%.0f | %r",
+                    line.page + 1, line.conf * 100, pub_candidate
+                )
+                # Medium confidence for keyword-based detection
+                conf = 0.68 if line.conf >= 0.75 else 0.60
+                return pub_candidate, "publisher_keyword_ocr", conf
+    
+    return None
+
+
 def _field(value: str, source: str, confidence: float, status: str) -> dict[str, Any]:
     cleaned = _valid(value)
     if not cleaned:
@@ -722,6 +1043,12 @@ def _decide(
 
     # ---------------- TITLE (PDF filename first, with clean fallbacks) ----------------
     clean_fname = _valid(_fix_filename(filename_title))
+    if re.fullmatch(
+        r"[0-9a-fA-F]{8}[-_\s][0-9a-fA-F]{4}[-_\s][0-9a-fA-F]{4}"
+        r"[-_\s][0-9a-fA-F]{4}[-_\s][0-9a-fA-F]{12}",
+        clean_fname,
+    ):
+        clean_fname = ""
     embedded = _valid(info.get("title") or "", check_junk=True)
     label_hit = _find_label(flat, TITLE_LABELS, 150)
     layout_hit = _title_from_layout(pages)
@@ -745,36 +1072,96 @@ def _decide(
     title_value = fields["title"]["value"]
 
     # ---------------- AUTHOR ----------------
+    logger.debug(
+        "AUTHOR SEARCH | flat_lines=%d title=%r",
+        len(flat),
+        title_value,
+    )
+
     author = _valid(info.get("author") or "", check_junk=True)
     if author and (_looks_like_filename(author) or similar(author, clean_fname or filename_title) >= 0.8):
+        logger.debug("AUTHOR | PDF metadata %r discarded (junk/filename-like)", author)
         author = ""
     author = _tidy_author(author) if author else ""
-    hit = _find_label(flat, AUTHOR_LABELS, 80)
-    if hit:
-        hit = (_tidy_author(hit[0]), hit[1])
+
+    logger.debug(
+        "AUTHOR | step=pdf_metadata raw=%r cleaned=%r",
+        info.get("author", ""),
+        author,
+    )
 
     if author:
+        logger.debug("AUTHOR | RESULT source=pdf_metadata value=%r", author)
         fields["author"] = _field(author, "pdf_metadata", 0.90, "detected")
-    elif hit and hit[0]:
-        fields["author"] = _field(hit[0], "opening_page_label", 0.85, "detected")
     else:
-        guess = _tidy_author(_guess_author(flat, title_value), trim=True)
-        if guess:
-            fields["author"] = _field(guess, "name_like_line", 0.60, "suggested")
+        # Fallback 1: search for author label + following text (مصنف: / تالیف:)
+        hit = _find_label(flat, AUTHOR_LABELS, 80)
+        if hit:
+            hit_value = _tidy_author(hit[0])
+            if hit_value:
+                logger.debug("AUTHOR | RESULT source=opening_page_label value=%r", hit_value)
+                fields["author"] = _field(hit_value, "opening_page_label", 0.75, "suggested")
+            else:
+                logger.debug("AUTHOR | label found but value invalid/empty")
+                fields["author"] = _field("", "not_found", 0.0, "needs_review")
         else:
-            nearby_author = _tidy_author(_fallback_nearby_author(flat, title_value), trim=True)
-            fields["author"] = (
-                _field(nearby_author, "nearby_author_line", 0.45, "suggested")
-                if nearby_author else _field("", "not_found", 0.0, "needs_review")
-            )
+            # Fallback 2: search for honorific + name pattern (Sheikh/Maulana/Dr. + Name)
+            # This catches cases where PDFs have author names without explicit labels
+            honorific_result = _extract_author_from_honorific(flat)
+            if honorific_result:
+                author_value_new, source, conf = honorific_result
+                logger.debug("AUTHOR | RESULT source=%s value=%r conf=%.2f", source, author_value_new, conf)
+                fields["author"] = _field(author_value_new, source, conf, "suggested")
+            else:
+                # Fallback 3: search for high-confidence bare names (no prefix needed)
+                # This catches 'Abdul Razaq bin Abdul' type author names
+                direct_result = _extract_author_direct_name(flat)
+                if direct_result:
+                    author_value_new, source, conf = direct_result
+                    logger.debug("AUTHOR | RESULT source=%s value=%r conf=%.2f", source, author_value_new, conf)
+                    fields["author"] = _field(author_value_new, source, conf, "suggested")
+                else:
+                    logger.debug("AUTHOR | RESULT source=not_found (no PDF metadata, label, honorific, or direct name match)")
+                    fields["author"] = _field("", "not_found", 0.0, "needs_review")
 
     author_value = fields["author"]["value"]
 
     # ---------------- PUBLISHER ----------------
-    pub_value, pub_source, pub_conf, pub_status = _pick_publisher(flat, title_value, author_value)
-    fields["publisher"] = _field(_clean_publisher_suffix(pub_value), pub_source, pub_conf, pub_status)
+    logger.debug(
+        "PUBLISHER SEARCH | flat_lines=%d title=%r author=%r",
+        len(flat),
+        title_value,
+        author_value,
+    )
+    
+    # Try improved publisher detection first (keyword-based OCR)
+    pub_result = _extract_publisher_from_keywords(flat, title_value, author_value)
+    if pub_result:
+        pub_value, pub_source, pub_conf = pub_result
+        cleaned_pub = _clean_publisher_suffix(pub_value)
+        logger.debug(
+            "PUBLISHER | RESULT source=%s raw=%r cleaned=%r conf=%.2f (from keywords)",
+            pub_source,
+            pub_value,
+            cleaned_pub,
+            pub_conf,
+        )
+        fields["publisher"] = _field(cleaned_pub, pub_source, pub_conf, "suggested")
+    else:
+        # Fallback to original multi-strategy publisher detection
+        pub_value, pub_source, pub_conf, pub_status = _pick_publisher(flat, title_value, author_value)
+        cleaned_pub = _clean_publisher_suffix(pub_value)
+        logger.debug(
+            "PUBLISHER | RESULT source=%s raw=%r cleaned=%r conf=%.2f",
+            pub_source,
+            pub_value,
+            cleaned_pub,
+            pub_conf,
+        )
+        fields["publisher"] = _field(cleaned_pub, pub_source, pub_conf, pub_status)
 
     # ---------------- CATEGORY (title word match first, then pages 1-10) ----------------
+    logger.debug("CATEGORY SEARCH | filename=%r title=%r", clean_fname, title_value)
     combined_cat_context = f"{clean_fname} {body_text}".strip()
     title_inferred = _infer_category(clean_fname or title_value, "")
     if title_inferred:
@@ -789,6 +1176,13 @@ def _decide(
             _field(inferred, "page_keyword_inference", 0.65, "suggested")
             if inferred else _field("", "not_found", 0.0, "needs_review")
         )
+
+    logger.debug(
+        "CATEGORY | RESULT source=%s value=%r",
+        fields["category"]["source"],
+        fields["category"]["value"],
+    )
+
     return fields
 
 
@@ -825,11 +1219,30 @@ def extract_book_metadata(
     filename_title = _fix_filename(filename_title)
     n_pages = min(MAX_SCAN_PAGES, len(doc))
 
+    logger.info(
+        "METADATA START | file=%r pages_to_scan=%d pdf_author=%r pdf_subject=%r",
+        filename_title,
+        n_pages,
+        info.get("author", ""),
+        info.get("subject", ""),
+    )
+
     # 1) native text (brand / tagline removed). Pages without real text need OCR.
     pages: list[list[Line]] = []
     for n in range(n_pages):
         try:
-            pages.append([] if n in SKIP_PAGES else _native_lines(doc[n], n))
+            page_lines = [] if n in SKIP_PAGES else _native_lines(doc[n], n)
+            usable = len(page_lines)
+            if usable:
+                logger.debug(
+                    "NATIVE pg%d | %d usable lines (first: %r)",
+                    n + 1,
+                    usable,
+                    page_lines[0].text[:60] if page_lines else "",
+                )
+            else:
+                logger.debug("NATIVE pg%d | skipped/empty", n + 1)
+            pages.append(page_lines)
         except Exception:
             logger.exception("Native text failed on page %s", n + 1)
             pages.append([])
@@ -840,31 +1253,83 @@ def extract_book_metadata(
 
     needs_ocr = [n for n in OCR_ORDER if n < n_pages and n not in SKIP_PAGES and letters(pages[n]) < 25]
 
+    logger.debug(
+        "NATIVE pass complete | total_lines=%d needs_ocr_pages=%s",
+        sum(len(p) for p in pages),
+        [n + 1 for n in needs_ocr],
+    )
+
     fields = _decide(pages, info, filename_title)
 
-    # 2) OCR lazily, most useful pages first, stop as soon as everything is found
+    # 2) OCR lazily (EasyOCR), most useful pages first, stop as soon as everything is found
     if needs_ocr:
-        from app.services.pipeline import _configure_metadata_ocr
-
-        installed = _configure_metadata_ocr()
-        lang = "+".join(code for code in ("urd", "eng") if code in installed)
+        lang = "urd+eng"
         done = 0
         for n in needs_ocr:
             if not lang or done >= MAX_OCR_PAGES or _is_complete(fields):
                 break
+            is_cover = (n == 0)
+            logger.debug(
+                "OCR pg%d | lang=%s%s (attempt %d/%d)",
+                n + 1, lang,
+                " +cover_strip" if is_cover else "",
+                done + 1, MAX_OCR_PAGES,
+            )
             try:
-                pages[n] = _ocr_lines(doc[n], n, lang)
+                if is_cover:
+                    # Cover page: crop the author-name band (18–44% of height) and
+                    # remove the blue URL watermark before OCR. The decorative circles
+                    # fill the lower half and confuse full-page segmentation.
+                    cover_lines = _ocr_cover_author_strip(doc[n], n, lang)
+                    # Merge cover strip results on top of whatever normal OCR returns
+                    # (normal OCR may still find publisher/footer text at bottom).
+                    normal_lines = _ocr_lines(doc[n], n, lang, remove_blue=True)
+                    pages[n] = cover_lines + [
+                        ln for ln in normal_lines
+                        if not any(_m(ln.text) == _m(cl.text) for cl in cover_lines)
+                    ]
+                else:
+                    pages[n] = _ocr_lines(doc[n], n, lang)
+                logger.debug(
+                    "OCR pg%d | %d lines extracted",
+                    n + 1,
+                    len(pages[n]),
+                )
+                # Log each OCR line so the content is visible in debug log
+                for i, ln in enumerate(pages[n]):
+                    logger.debug(
+                        "OCR pg%d line[%d] conf=%.0f src=%s | %r",
+                        n + 1, i, ln.conf, ln.source, ln.text[:80],
+                    )
             except Exception as exc:
                 logger.warning("Metadata OCR failed on page %s: %s", n + 1, exc)
                 pages[n] = []
             done += 1
             fields = _decide(pages, info, filename_title)
+            logger.debug(
+                "OCR pg%d | after re-decide: author=%r publisher=%r",
+                n + 1,
+                fields.get("author", {}).get("value", ""),
+                fields.get("publisher", {}).get("value", ""),
+            )
 
     if _debug is not None:
         _debug.extend(_drop_repeated(pages))
 
-    return {name: fields[name]["value"] for name in METADATA_FIELDS} | {
+    result = {name: fields[name]["value"] for name in METADATA_FIELDS} | {
         "field_status": {n: fields[n]["status"] for n in METADATA_FIELDS},
         "field_confidence": {n: fields[n]["confidence"] for n in METADATA_FIELDS},
         "field_sources": {n: fields[n]["source"] for n in METADATA_FIELDS},
     }
+
+    logger.info(
+        "METADATA END | file=%r → "
+        "title=%r(src=%s) author=%r(src=%s) publisher=%r(src=%s) category=%r(src=%s)",
+        filename_title,
+        result["title"], result["field_sources"]["title"],
+        result["author"], result["field_sources"]["author"],
+        result["publisher"], result["field_sources"]["publisher"],
+        result["category"], result["field_sources"]["category"],
+    )
+
+    return result
